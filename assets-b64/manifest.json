@@ -1,0 +1,222 @@
+[
+  {
+    "path": "src/assets/models/animal-barn-owl.glb",
+    "b64": "src__assets__models__animal-barn-owl.glb.b64",
+    "bytes": 443088
+  },
+  {
+    "path": "src/assets/models/animal-cottontail-rabbit.glb",
+    "b64": "src__assets__models__animal-cottontail-rabbit.glb.b64",
+    "bytes": 478516
+  },
+  {
+    "path": "src/assets/models/animal-deer.glb",
+    "b64": "src__assets__models__animal-deer.glb.b64",
+    "bytes": 449732
+  },
+  {
+    "path": "src/assets/models/animal-frog.glb",
+    "b64": "src__assets__models__animal-frog.glb.b64",
+    "bytes": 402904
+  },
+  {
+    "path": "src/assets/models/animal-grey-heron.glb",
+    "b64": "src__assets__models__animal-grey-heron.glb.b64",
+    "bytes": 508600
+  },
+  {
+    "path": "src/assets/models/animal-honey-bee.glb",
+    "b64": "src__assets__models__animal-honey-bee.glb.b64",
+    "bytes": 533436
+  },
+  {
+    "path": "src/assets/models/animal-mallard-duck.glb",
+    "b64": "src__assets__models__animal-mallard-duck.glb.b64",
+    "bytes": 420840
+  },
+  {
+    "path": "src/assets/models/animal-monarch-butterfly.glb",
+    "b64": "src__assets__models__animal-monarch-butterfly.glb.b64",
+    "bytes": 422260
+  },
+  {
+    "path": "src/assets/models/animal-painted-turtle.glb",
+    "b64": "src__assets__models__animal-painted-turtle.glb.b64",
+    "bytes": 445060
+  },
+  {
+    "path": "src/assets/models/animal-red-fox.glb",
+    "b64": "src__assets__models__animal-red-fox.glb.b64",
+    "bytes": 407300
+  },
+  {
+    "path": "src/assets/models/animal-red-squirrel.glb",
+    "b64": "src__assets__models__animal-red-squirrel.glb.b64",
+    "bytes": 512512
+  },
+  {
+    "path": "src/assets/models/animal-robin.glb",
+    "b64": "src__assets__models__animal-robin.glb.b64",
+    "bytes": 444044
+  },
+  {
+    "path": "src/assets/models/bush.glb",
+    "b64": "src__assets__models__bush.glb.b64",
+    "bytes": 140824
+  },
+  {
+    "path": "src/assets/models/bushflowers.glb",
+    "b64": "src__assets__models__bushflowers.glb.b64",
+    "bytes": 286052
+  },
+  {
+    "path": "src/assets/models/dead1.glb",
+    "b64": "src__assets__models__dead1.glb.b64",
+    "bytes": 255444
+  },
+  {
+    "path": "src/assets/models/fern.glb",
+    "b64": "src__assets__models__fern.glb.b64",
+    "bytes": 152760
+  },
+  {
+    "path": "src/assets/models/fish-channel-catfish.glb",
+    "b64": "src__assets__models__fish-channel-catfish.glb.b64",
+    "bytes": 428544
+  },
+  {
+    "path": "src/assets/models/fish-common-carp.glb",
+    "b64": "src__assets__models__fish-common-carp.glb.b64",
+    "bytes": 419376
+  },
+  {
+    "path": "src/assets/models/fish-discus-fish.glb",
+    "b64": "src__assets__models__fish-discus-fish.glb.b64",
+    "bytes": 461136
+  },
+  {
+    "path": "src/assets/models/fish-goldfish.glb",
+    "b64": "src__assets__models__fish-goldfish.glb.b64",
+    "bytes": 365440
+  },
+  {
+    "path": "src/assets/models/fish-koi-fish.glb",
+    "b64": "src__assets__models__fish-koi-fish.glb.b64",
+    "bytes": 421448
+  },
+  {
+    "path": "src/assets/models/fish-largemouth-bass.glb",
+    "b64": "src__assets__models__fish-largemouth-bass.glb.b64",
+    "bytes": 496184
+  },
+  {
+    "path": "src/assets/models/fish-northern-pike.glb",
+    "b64": "src__assets__models__fish-northern-pike.glb.b64",
+    "bytes": 533860
+  },
+  {
+    "path": "src/assets/models/fish-rainbow-trout.glb",
+    "b64": "src__assets__models__fish-rainbow-trout.glb.b64",
+    "bytes": 558100
+  },
+  {
+    "path": "src/assets/models/fish-sardine-fish.glb",
+    "b64": "src__assets__models__fish-sardine-fish.glb.b64",
+    "bytes": 456588
+  },
+  {
+    "path": "src/assets/models/flowergroup.glb",
+    "b64": "src__assets__models__flowergroup.glb.b64",
+    "bytes": 293260
+  },
+  {
+    "path": "src/assets/models/grass.glb",
+    "b64": "src__assets__models__grass.glb.b64",
+    "bytes": 14048
+  },
+  {
+    "path": "src/assets/models/hero-oak.glb",
+    "b64": "src__assets__models__hero-oak.glb.b64",
+    "bytes": 572368
+  },
+  {
+    "path": "src/assets/models/hero-pine.glb",
+    "b64": "src__assets__models__hero-pine.glb.b64",
+    "bytes": 591436
+  },
+  {
+    "path": "src/assets/models/mushroom.glb",
+    "b64": "src__assets__models__mushroom.glb.b64",
+    "bytes": 50256
+  },
+  {
+    "path": "src/assets/models/pine1.glb",
+    "b64": "src__assets__models__pine1.glb.b64",
+    "bytes": 220592
+  },
+  {
+    "path": "src/assets/models/pine2.glb",
+    "b64": "src__assets__models__pine2.glb.b64",
+    "bytes": 139856
+  },
+  {
+    "path": "src/assets/models/pine3.glb",
+    "b64": "src__assets__models__pine3.glb.b64",
+    "bytes": 214488
+  },
+  {
+    "path": "src/assets/models/plant.glb",
+    "b64": "src__assets__models__plant.glb.b64",
+    "bytes": 145848
+  },
+  {
+    "path": "src/assets/models/rock1.glb",
+    "b64": "src__assets__models__rock1.glb.b64",
+    "bytes": 34232
+  },
+  {
+    "path": "src/assets/models/rock2.glb",
+    "b64": "src__assets__models__rock2.glb.b64",
+    "bytes": 38092
+  },
+  {
+    "path": "src/assets/models/rock3.glb",
+    "b64": "src__assets__models__rock3.glb.b64",
+    "bytes": 44928
+  },
+  {
+    "path": "src/assets/models/tree1.glb",
+    "b64": "src__assets__models__tree1.glb.b64",
+    "bytes": 346188
+  },
+  {
+    "path": "src/assets/models/tree2.glb",
+    "b64": "src__assets__models__tree2.glb.b64",
+    "bytes": 300548
+  },
+  {
+    "path": "src/assets/models/tree3.glb",
+    "b64": "src__assets__models__tree3.glb.b64",
+    "bytes": 395240
+  },
+  {
+    "path": "src/assets/models/tree4.glb",
+    "b64": "src__assets__models__tree4.glb.b64",
+    "bytes": 455780
+  },
+  {
+    "path": "src/assets/models/twisted1.glb",
+    "b64": "src__assets__models__twisted1.glb.b64",
+    "bytes": 607968
+  },
+  {
+    "path": "src/assets/textures/ground-grass-color.jpg",
+    "b64": "src__assets__textures__ground-grass-color.jpg.b64",
+    "bytes": 100655
+  },
+  {
+    "path": "src/assets/textures/ground-grass-normal.jpg",
+    "b64": "src__assets__textures__ground-grass-normal.jpg.b64",
+    "bytes": 93451
+  }
+]
