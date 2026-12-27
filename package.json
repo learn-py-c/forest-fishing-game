@@ -1,0 +1,30 @@
+{
+  "name": "forest-fishing-game",
+  "version": "2.2.5",
+  "private": true,
+  "type": "module",
+  "description": "\u5468\u672b\u4f11\u95f2\u7684 3D \u68ee\u6797\u9493\u9c7c\u6e38\u620f\uff1a\u7b2c\u4e00\u4eba\u79f0\u63a2\u7d22\u3001\u56db\u5b63\u663c\u591c\u751f\u6001\u3001\u6c34\u7f51\u4e0e\u6c34\u4e0b\u7ed3\u6784\u300112 \u79cd\u9c7c\u6309\u9c7c\u79cd\u533a\u5206\u4e0a\u9c7c\u52a8\u753b\u3002",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host --port 4173",
+    "typecheck": "tsc --noEmit",
+    "postinstall": "node scripts/decode-assets.mjs"
+  },
+  "dependencies": {
+    "@tanstack/react-query": "^5.100.10",
+    "react": "^19.2.5",
+    "react-dom": "^19.2.5",
+    "three": "^0.180.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.13",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "@types/three": "^0.180.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "tailwindcss": "^4.1.13",
+    "typescript": "^5.6.3",
+    "vite": "^6.3.5"
+  }
+}
