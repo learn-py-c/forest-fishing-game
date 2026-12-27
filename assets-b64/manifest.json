@@ -5,6 +5,11 @@
     "bytes": 443088
   },
   {
+    "path": "src/assets/models/animal-cat.glb",
+    "b64": "src__assets__models__animal-cat.glb.b64",
+    "bytes": 354628
+  },
+  {
     "path": "src/assets/models/animal-cottontail-rabbit.glb",
     "b64": "src__assets__models__animal-cottontail-rabbit.glb.b64",
     "bytes": 478516
@@ -218,5 +223,10 @@
     "path": "src/assets/textures/ground-grass-normal.jpg",
     "b64": "src__assets__textures__ground-grass-normal.jpg.b64",
     "bytes": 93451
+  },
+  {
+    "path": "build/icon.png",
+    "b64": "build__icon.png.b64",
+    "bytes": 114111
   }
 ]

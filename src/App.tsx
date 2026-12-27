@@ -14,6 +14,12 @@ import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { gameAudio } from "./game/audio";
 import {
+  BAIT_PHYSICS, DIFFICULTIES, FIGHT_MOVES, FIGHT_PROFILES, LINE_TYPES, ROD_TYPES,
+  castOffset, comboAdvice, difficultyParams, gearBiteMul, gearControl,
+  lineType, pickFightMove, rodType, speciesGearAdvice, stepWind,
+  type Difficulty, type MoveId, type WindState,
+} from "./game/fishing";
+import {
   ACHIEVEMENTS, BAITS, ECO_ENTRIES, FISH, RARITY_BASE_WEIGHT, ROD_SKINS,
   dayKey, pickTasks, weekKey,
   type BaitId, type CatchEvent, type FishSpecies, type Season, type TimeOfDay, type Weather,
@@ -51,6 +57,13 @@ interface SaveData {
   timeSpeed: number;
   eco: Record<string, number>;
   quality: QualityMode;
+  // V2.3.0 fishing depth (all optional in old saves, migrated below)
+  difficulty: Difficulty;
+  rodTypeId: string;
+  lineId: string;
+  unlockedRodTypes: string[];
+  unlockedLines: string[];
+  restedCasts: number;
   pos?: { x: number; z: number; yaw: number } | null;
   tasks: TaskState;
 }
@@ -63,6 +76,8 @@ function defaultSave(): SaveData {
     rodSkinId: "wood", baitId: "worm", muted: false, ambienceVolume: 0.28, ambienceVersion: 2, tutorialSeen: false,
     timeOfDay: "morning", weather: "sunny", season: "summer",
     autoSeason: true, autoTime: true, timeSpeed: 1, eco: {}, quality: "auto", pos: null,
+    difficulty: "standard", rodTypeId: "allround", lineId: "std",
+    unlockedRodTypes: ["allround"], unlockedLines: ["fine", "std"], restedCasts: 0,
     tasks: { day: dayKey(), week: weekKey(), progress: {}, claimed: [], weekSpecies: [] },
   };
 }
@@ -93,6 +108,14 @@ function parseSave(raw: string | null): SaveData {
         : 0.28,
       ambienceVersion: 2,
       pos: parsed.pos ?? null,
+      // V2.3.0 migration: old saves keep their skins/baits and gain
+      // the default rod type + standard/fine lines, standard difficulty.
+      difficulty: parsed.difficulty ?? "standard",
+      rodTypeId: parsed.rodTypeId ?? "allround",
+      lineId: parsed.lineId ?? "std",
+      unlockedRodTypes: parsed.unlockedRodTypes?.length ? parsed.unlockedRodTypes : ["allround"],
+      unlockedLines: parsed.unlockedLines?.length ? parsed.unlockedLines : ["fine", "std"],
+      restedCasts: parsed.restedCasts ?? 0,
       tasks: { ...base.tasks, ...(parsed.tasks ?? {}) },
     };
     if (merged.tasks.day !== dayKey()) {
@@ -228,6 +251,7 @@ const SPOT_WEIGHTS: Record<SpotId, Record<string, number>> = {
 function rollSpecies(
   bait: BaitId, dist: number, time: TimeOfDay, weather: Weather, spot: SpotId,
   season: Season = "summer", habitat?: HabitatInfo,
+  gear?: { lineId: string; difficulty: Difficulty },
 ): FishSpecies {
   const weighted = FISH.map((f) => {
     let w = (RARITY_BASE_WEIGHT[f.rarity] ?? 10) * f.baitWeights[bait] * f.timeWeights[time]
@@ -240,6 +264,9 @@ function rollSpecies(
       w *= f.id === "hongzun" || f.id === "jiyu" ? 1.5 : 0.9;
     }
     w *= SPOT_WEIGHTS[spot][f.id] ?? 1;
+    // Rod/line/bait synergy (V2.3.0): line stealth vs wariness,
+    // bait size vs mouth, scent vs bottom feeders.
+    if (gear) w *= gearBiteMul(f, lineType(gear.lineId), bait, difficultyParams(gear.difficulty));
     // Underwater structure the cast actually landed on (V2.1.1):
     // primary habitat full weight, secondary structures dampened.
     if (habitat) {
@@ -607,6 +634,7 @@ export function App() {
     heading: 0, tier: 2, fps: 60, pixelRatio: 1, dynScale: 1,
     triangles: 0, drawCalls: 0, textureMB: 0, shadowMapSize: 0,
     visibleChunks: 0, chunkMeshes: 0, frameMs: 0,
+    windRelDeg: 0, windSpeed: 0, stamina: 100, campDist: 999,
   });
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -639,6 +667,21 @@ export function App() {
     announcedSpot: null as SpotId | null,
     catchT: 0, pendingCaught: null as CaughtFish | null,
     streamAudioAt: 0, stateAt: 0, minimapAt: 0,
+    // V2.3.0 wind field + cast/fight records (probe-readable)
+    windDeg: 55, windGustPhase: 0,
+    wind: { deg: 55, speed: 1.6, x: 0.82, z: -0.57 } as WindState,
+    lastCast: null as null | {
+      aim: { x: number; z: number }; landed: { x: number; z: number };
+      offsetM: number; windOffsetM: number; scatterM: number;
+      windSpeed: number; windDeg: number; bait: BaitId; rodTypeId: string;
+      difficulty: Difficulty; power: number;
+    },
+    // V2.3.0 fight choreography
+    move: null as MoveId | null, moveDir: 1, moveUntil: 0, nextMoveAt: 0,
+    stamina: 100, staminaMax: 100, finalDone: false,
+    moveLog: [] as { move: MoveId; at: number; correct: number; wrong: number }[],
+    moveCorrect: 0, moveWrong: 0,
+    grillUntil: 0,
   });
 
   const toast = useCallback((text: string, kind: Toast["kind"] = "info") => {
@@ -744,7 +787,33 @@ export function App() {
     const world = worldRef.current;
     if (!world || g.phase !== "charging") return;
     const power = clamp(g.charge, 0.06, 1);
-    const { target, distNorm, inWater } = world.castTargetFor(power);
+    const s = saveRef.current;
+    const rod = rodType(s?.rodTypeId);
+    const diff = difficultyParams(s?.difficulty);
+    const aim = world.castTargetFor(power, rod.castMul);
+    // Environment interference (V2.3.0): wind drift + scatter move
+    // the real landing point away from the aim point. Heavy bait and
+    // an accurate rod fight it; rain and hardcore amplify it.
+    const offset = castOffset({
+      power, wind: g.wind, bait: s?.baitId ?? "worm", rod,
+      weather: s?.weather ?? "sunny", difficulty: diff,
+    });
+    const target = aim.target.clone();
+    target.x += offset.dx;
+    target.z += offset.dz;
+    const distNorm = aim.distNorm;
+    const inWater = world.isWaterPoint(target.x, target.z);
+    g.lastCast = {
+      aim: { x: aim.target.x, z: aim.target.z },
+      landed: { x: target.x, z: target.z },
+      offsetM: Math.round(offset.totalM * 100) / 100,
+      windOffsetM: Math.round(Math.hypot(offset.windDx, offset.windDz) * 100) / 100,
+      scatterM: Math.round(offset.scatterM * 100) / 100,
+      windSpeed: Math.round(g.wind.speed * 100) / 100,
+      windDeg: Math.round(g.wind.deg),
+      bait: s?.baitId ?? "worm", rodTypeId: rod.id,
+      difficulty: diff.id, power: Math.round(power * 100) / 100,
+    };
     if (!inWater) {
       setPhase("idle");
       world.view.charge = 0;
@@ -774,9 +843,11 @@ export function App() {
     const fishActivity = world.fishActivityAt(g.target);
     const habitat = world.habitatAt(g.target.x, g.target.z);
     g.habitat = habitat;
+    const diff = difficultyParams(s?.difficulty);
     g.species = rollSpecies(
       s?.baitId ?? "worm", g.dist, s?.timeOfDay ?? "morning", s?.weather ?? "sunny", spot,
       s?.season ?? "summer", habitat,
+      { lineId: s?.lineId ?? "std", difficulty: diff.id },
     );
     const size = rollSize(g.species, g.dist + (spot === "dock" || spot === "ice" ? 0.15 : 0));
     g.weightKg = size.weightKg;
@@ -791,11 +862,18 @@ export function App() {
     // Season + visible fish-school density drive the wait (V2.1.0).
     const seasonK = { spring: 0.86, summer: 1, autumn: 0.9, winter: 1.55 }[s?.season ?? "summer"];
     biteIn *= seasonK / clamp(fishActivity, 0.35, 1.45);
+    // Gear synergy shortens/lengthens the wait for this species, and
+    // a campfire rest makes the next few casts calmer (V2.3.0).
+    biteIn /= clamp(gearBiteMul(g.species, lineType(s?.lineId), s?.baitId ?? "worm", diff), 0.6, 1.5);
+    if ((s?.restedCasts ?? 0) > 0) {
+      biteIn *= 0.82;
+      updateSave((prev) => ({ ...prev, restedCasts: Math.max(0, prev.restedCasts - 1) }));
+    }
     biteIn = clamp(biteIn, 1.6, 15);
     g.biteAt = biteIn;
     // Snag risk in the middle of dense weed / logs / reef: the line
     // tightens and trembles, then snaps — graphic only, no text.
-    g.snagAt = Math.random() < habitat.snagRisk * 0.85
+    g.snagAt = Math.random() < habitat.snagRisk * 0.85 * diff.snag
       ? rand(1.1, Math.max(1.4, biteIn * 0.8))
       : -1;
     g.snagUntil = 0;
@@ -803,7 +881,11 @@ export function App() {
     g.nibbles = [biteIn - rand(1.5, 2.1), biteIn - rand(0.6, 0.95)].filter((n) => n > 0.8);
     g.nibbleFired = new Set();
     g.lastNibbleAt = -10;
-    g.biteWindow = g.species.rarity >= 4 ? 1.35 : 1.7;
+    // Wary fish on a visible line give a shorter window; difficulty
+    // scales the whole thing (casual forgiving, hardcore tight).
+    g.biteWindow = (g.species.rarity >= 4 ? 1.35 : 1.7)
+      * diff.biteWindow
+      * clamp(0.82 + lineType(s?.lineId).stealth * 0.18, 0.9, 1.12);
     world.view.bobberDip = 0;
     world.view.nibbleStrength = 0;
     world.view.biteStrength = 0;
@@ -823,8 +905,10 @@ export function App() {
       world.view.catchSpecies = null;
       world.view.holding = false;
       world.view.surge = false;
+      world.view.fightMove = null;
     }
     g.holding = false;
+    g.move = null;
     g.pendingCaught = null;
     g.fightPos = null;
     setPhase("idle");
@@ -843,6 +927,20 @@ export function App() {
     g.fightElapsed = 0;
     g.surgeAt = rand(2.0, 3.4);
     g.surgeUntil = 0;
+    // V2.3.0 struggle choreography: stamina pool by species + size,
+    // first move after a short settle, final surge near the bank.
+    const sizeK = 0.7 + g.weightKg / Math.max(0.4, g.species.weightKg[1]) * 0.6;
+    g.staminaMax = 100 * g.species.stamina * sizeK;
+    g.stamina = g.staminaMax;
+    g.move = null;
+    g.moveDir = 1;
+    g.moveUntil = 0;
+    g.nextMoveAt = rand(1.4, 2.2);
+    g.finalDone = false;
+    g.moveLog = [];
+    g.moveCorrect = 0;
+    g.moveWrong = 0;
+    world.view.fightMove = null;
     g.overTension = 0;
     g.slack = 0;
     g.fightPos = g.target.clone();
@@ -939,6 +1037,8 @@ export function App() {
         release10: next.totalReleased >= 10,
         perfect10: next.perfectHooks >= 10,
         collector: Object.keys(collection).length >= FISH.length,
+        fine_line_big: s.lineId === "fine" && weightKg >= 2,
+        hardcore_big: s.difficulty === "hardcore" && species.rarity >= 3,
       };
       const unlocked = [...prev.achievements];
       for (const ach of ACHIEVEMENTS) {
@@ -966,6 +1066,27 @@ export function App() {
     setPhase("idle");
     setHint("走到水边钓点，按住「抛竿」蓄力；也能四处走走看看动物");
   }, [caught, updateSave, toast, setPhase]);
+
+  // ---------- Campfire rest (V2.3.0) ----------
+  const restAtCampfire = useCallback(() => {
+    const world = worldRef.current;
+    if (!world || game.current.phase !== "idle") return;
+    gameAudio.ensure();
+    world.view.grilling = true;
+    game.current.grillUntil = performance.now() + 7000;
+    const first = !saveRef.current?.achievements.includes("campfire");
+    updateSave((prev) => {
+      const next: SaveData = { ...prev, restedCasts: 3 };
+      if (!prev.achievements.includes("campfire")) {
+        next.achievements = [...prev.achievements, "campfire"];
+        next.points += 60;
+      }
+      return next;
+    });
+    toast("🔥 在篝火边烤鱼休息：接下来 3 次抛竿咬口更快、溜鱼更稳，橘猫在旁边陪着", "reward");
+    if (first) window.setTimeout(() => toast("成就解锁：篝火晚餐 +60 积分", "reward"), 600);
+    gameAudio.reward();
+  }, [updateSave, toast]);
 
   // ---------- World setup (downloaded CC0 models first) ----------
   const saveLoaded = save !== null;
@@ -1016,6 +1137,51 @@ export function App() {
       window.addEventListener("resize", onResize);
       (window as unknown as { __forestGame?: unknown }).__forestGame = {
         world, game: game.current, pressAction, releaseAction, audio: gameAudio,
+        // V2.3.0 fishing-depth evidence: pure-logic samplers + live
+        // wind/cast/fight records, readable via the probe.
+        fishing: {
+          castOffset, gearBiteMul, gearControl, difficultyParams,
+          rodType, lineType, pickFightMove,
+          difficulties: DIFFICULTIES, rodTypes: ROD_TYPES, lineTypes: LINE_TYPES,
+          baitPhysics: BAIT_PHYSICS, fightMoves: FIGHT_MOVES, fightProfiles: FIGHT_PROFILES,
+          getState: () => ({
+            wind: game.current.wind,
+            lastCast: game.current.lastCast,
+            move: game.current.move,
+            moveLog: game.current.moveLog,
+            stamina: game.current.stamina,
+            staminaMax: game.current.staminaMax,
+            tension: game.current.tension,
+            progress: game.current.progress,
+            save: saveRef.current
+              ? {
+                  difficulty: saveRef.current.difficulty,
+                  rodTypeId: saveRef.current.rodTypeId,
+                  lineId: saveRef.current.lineId,
+                  unlockedRodTypes: saveRef.current.unlockedRodTypes,
+                  unlockedLines: saveRef.current.unlockedLines,
+                  restedCasts: saveRef.current.restedCasts,
+                }
+              : null,
+          }),
+          // Stage a real fight (species repertoire + stamina) without
+          // waiting for a random bite. Probe-only, not in the UI.
+          debugHook: (speciesId: string, weightKg?: number) => {
+            const species = FISH.find((f) => f.id === speciesId) ?? FISH[2]!;
+            const g = game.current;
+            const w = worldRef.current;
+            if (!w) return { error: "world not ready" };
+            w.teleport(2, -20.5, 0.04, -0.22);
+            g.species = species;
+            g.weightKg = weightKg ?? (species.weightKg[0] + species.weightKg[1]) / 2;
+            g.lengthCm = Math.round((species.lengthCm[0] + species.lengthCm[1]) / 2);
+            g.target = new THREE.Vector3(2.4, 0.05, -29);
+            g.spotId = "reed";
+            g.habitat = w.habitatAt(2.4, -29);
+            hookFish(0.2);
+            return { speciesId: species.id, weightKg: g.weightKg, staminaMax: g.staminaMax };
+          },
+        },
         // V2.2.4 performance evidence for the probe/report.
         perf: {
           modelLoadMs: loadMs,
@@ -1119,6 +1285,24 @@ export function App() {
       world.input.s = clamp(s, -1, 1);
       world.input.run = g.keys.has("shift") || Math.hypot(g.joy.f, g.joy.s) > 0.92;
 
+      // V2.3.0 wind field: veers and gusts with weather/time/season;
+      // the world shows it through sway, leaves and the campfire.
+      {
+        const sv = saveRef.current;
+        const stepped = stepWind(
+          { deg: g.windDeg, gustPhase: g.windGustPhase }, dt,
+          sv?.weather ?? "sunny", sv?.timeOfDay ?? "morning", sv?.season ?? "summer",
+        );
+        g.windDeg = stepped.wind.deg;
+        g.windGustPhase = stepped.gustPhase;
+        g.wind = stepped.wind;
+        world.setWind(stepped.wind.x, stepped.wind.z, stepped.wind.speed, stepped.wind.deg);
+        if (g.grillUntil && now > g.grillUntil) {
+          g.grillUntil = 0;
+          world.view.grilling = false;
+        }
+      }
+
       // Spot / stream audio / state sync (~7fps is plenty).
       if (now - g.stateAt > 140) {
         g.stateAt = now;
@@ -1157,6 +1341,9 @@ export function App() {
           visibleChunks: state.visual.visibleChunks,
           chunkMeshes: state.visual.chunkMeshes,
           frameMs: state.visual.frameMs,
+          windRelDeg: Math.round(((g.wind.deg - state.headingDeg) % 360 + 360) % 360),
+          windSpeed: Math.round(g.wind.speed * 10) / 10,
+          campDist: state.campfire.dist,
         }));
         drawMinimap(state.pos, state.headingDeg, state.spot, state.observationMarker);
       }
@@ -1178,6 +1365,29 @@ export function App() {
 
       if (g.phase === "waiting" && g.target) {
         g.waitElapsed += dt;
+        // V2.3.0 bobber drift: stream current carries the rig
+        // downstream, wind pushes it across the lake. Drifting into
+        // structure raises snag risk; the player compensates by
+        // casting upstream / upwind of the target structure.
+        {
+          const diff = difficultyParams(saveRef.current?.difficulty);
+          const current = world.currentAt(g.target.x, g.target.z);
+          const driftX = (current.x + g.wind.x * g.wind.speed * 0.045) * diff.drift;
+          const driftZ = (current.z + g.wind.z * g.wind.speed * 0.045) * diff.drift;
+          const nx = g.target.x + driftX * dt;
+          const nz = g.target.z + driftZ * dt;
+          if (world.isWaterPoint(nx, nz)) {
+            g.target.x = nx;
+            g.target.z = nz;
+            world.view.castTarget = g.target;
+            const hab = world.habitatAt(nx, nz);
+            if (hab.snagRisk > (g.habitat?.snagRisk ?? 0) + 0.18 && g.snagAt < 0
+              && Math.random() < dt * 0.5 * diff.snag) {
+              g.snagAt = g.waitElapsed + rand(0.4, 1.2);
+            }
+            g.habitat = hab;
+          }
+        }
         // Snagged on structure: line tightens + trembles, bobber held,
         // then it snaps free. Graphic only — no timing text.
         if (g.snagAt > 0 && g.waitElapsed >= g.snagAt) {
@@ -1237,35 +1447,116 @@ export function App() {
       }
 
       if (g.phase === "reeling" && g.species && g.fightPos) {
+        // V2.3.0 struggle choreography: species repertoire of moves
+        // (burst / dive / cross / leap / roll / structure / final),
+        // each read from rod bend, line tremble and splashes. Correct
+        // response drains stamina and gains line; wrong response
+        // spikes tension (holding through a burst), slackens the hook
+        // (releasing through a leap/roll) or lets the fish reach
+        // structure (steering against a cross run).
         g.fightElapsed += dt;
-        const surging = g.fightElapsed < g.surgeUntil;
-        if (g.fightElapsed >= g.surgeAt && !surging) {
-          g.surgeUntil = g.fightElapsed + rand(0.8, 1.15);
-          g.surgeAt = g.fightElapsed + rand(2.4, 4.2);
-          world.addRipple(g.fightPos, true);
-          world.burstSplash(g.fightPos, 18);
-        }
+        const sv = saveRef.current;
+        const diff = difficultyParams(sv?.difficulty);
+        const rod = rodType(sv?.rodTypeId);
+        const line = lineType(sv?.lineId);
         const power = g.species.power * (0.75 + g.weightKg / Math.max(0.4, g.species.weightKg[1]) * 0.55);
-        if (g.holding) {
-          g.tension += dt * 17 * power * (surging ? 2.15 : 1);
-          // Dragging a fish through logs/weed/reef loads the line extra.
-          if (g.habitat && g.habitat.snagRisk > 0.15 && surging) {
-            g.tension += dt * 26 * g.habitat.snagRisk;
+        const control = gearControl(rod, line, power);
+        const staminaK = 0.45 + 0.55 * clamp(g.stamina / Math.max(1, g.staminaMax), 0, 1);
+        const nearStructure = (g.habitat?.snagRisk ?? 0) > 0.15;
+
+        // Move scheduling: final surge once, near the bank, if the
+        // fish still has strength; otherwise repertoire picks with
+        // calmer gaps as stamina drains.
+        if (!g.move && g.fightElapsed >= g.nextMoveAt) {
+          let moveId: MoveId;
+          if (!g.finalDone && g.progress >= 80 && g.stamina > g.staminaMax * 0.22
+            && g.species.power >= 0.95) {
+            moveId = "final";
+            g.finalDone = true;
+          } else if (g.stamina < g.staminaMax * 0.18 && Math.random() < 0.55) {
+            moveId = "calm";
+          } else {
+            moveId = pickFightMove(g.species.id, nearStructure);
           }
-          const safe = g.tension < 88;
-          g.progress += dt * (10.5 / g.species.stamina) * (safe ? 1 : 0.45);
+          const def = FIGHT_MOVES[moveId];
+          g.move = moveId;
+          g.moveDir = Math.random() < 0.5 ? -1 : 1;
+          g.moveUntil = g.fightElapsed + rand(def.dur[0], def.dur[1]) / Math.max(0.6, diff.fight * 0.9);
+          g.moveCorrect = 0;
+          g.moveWrong = 0;
+          g.moveLog.push({ move: moveId, at: Math.round(g.fightElapsed * 10) / 10, correct: 0, wrong: 0 });
+          world.view.fightMove = moveId;
+          world.view.fightDir = g.moveDir;
+          world.addRipple(g.fightPos, moveId !== "dive");
+          world.burstSplash(g.fightPos, Math.round(14 * def.splashMul));
+          if (moveId === "burst" || moveId === "final" || moveId === "leap") {
+            gameAudio.splash(true);
+          }
+        }
+        if (g.move && g.fightElapsed >= g.moveUntil) {
+          const log = g.moveLog[g.moveLog.length - 1];
+          if (log) { log.correct = g.moveCorrect; log.wrong = g.moveWrong; }
+          g.move = null;
+          world.view.fightMove = null;
+          g.nextMoveAt = g.fightElapsed + rand(0.9, 2.1) * (1.25 - staminaK * 0.45) / diff.fight;
+        }
+        const move = g.move ? FIGHT_MOVES[g.move] : null;
+        const surging = Boolean(move && move.id !== "calm");
+        g.surgeUntil = surging ? g.fightElapsed + 0.1 : 0;
+
+        // Player response: hold/release + steering (mouse slide /
+        // A,D / joystick). Steering with the run is correct.
+        const keySteer = (g.keys.has("d") || g.keys.has("arrowright") ? 1 : 0)
+          - (g.keys.has("a") || g.keys.has("arrowleft") ? 1 : 0);
+        const steer = clamp(world.rodSide * 1.5 + keySteer + g.joy.s, -1, 1);
+        let correct = true;
+        if (move) {
+          if (move.response === "release") correct = !g.holding;
+          else if (move.response === "hold") correct = g.holding;
+          else correct = Math.sign(steer) === g.moveDir && Math.abs(steer) > 0.22;
+          if (correct) g.moveCorrect += dt; else g.moveWrong += dt;
+        }
+
+        const restedK = (sv?.restedCasts ?? 0) > 0 ? 0.92 : 1;
+        if (g.holding) {
+          let tensionRate = 16 * power * diff.fight * staminaK * restedK
+            / (line.strength * rod.cushion);
+          if (move) {
+            tensionRate *= move.tensionMul * (correct ? 0.72 : 1.18);
+            if (move.id === "structure" && !correct) {
+              tensionRate += 30 * (g.habitat?.snagRisk ?? 0.3) * diff.snag;
+            }
+          }
+          if (nearStructure && surging) {
+            tensionRate += 20 * (g.habitat?.snagRisk ?? 0) * diff.snag;
+          }
+          g.tension += dt * tensionRate;
+          const safe = g.tension < line.snapAt - 5;
+          const progressRate = (10.5 / g.species.stamina)
+            * clamp(control, 0.55, 1.5)
+            * (move ? move.progressMul * (correct ? 1.15 : 0.35) : 1)
+            * (safe ? 1 : 0.4)
+            * (1.25 - staminaK * 0.4);
+          g.progress += dt * progressRate;
+          if (correct) g.stamina -= dt * (7 + progressRate * 0.9) * (move ? 1.25 : 1);
           if (now - g.reelClickAt > 95) { g.reelClickAt = now; gameAudio.reelClick(); }
         } else {
-          g.tension -= dt * 30;
-          g.progress -= dt * 1.1;
+          // Releasing through a burst/dive is correct and safe;
+          // releasing through a leap/roll lets the hook slacken.
+          const slacky = move && move.response === "hold";
+          g.tension -= dt * (move?.response === "release" ? 38 : 30);
+          g.progress -= dt * (move?.id === "burst" || move?.id === "final" ? 2.6 : 1.1) * staminaK;
+          if (slacky) g.slack += dt * 0.9;
+          if (move?.response === "release") g.stamina -= dt * 3.2;
         }
+        g.stamina = clamp(g.stamina, 0, g.staminaMax);
         g.tension = clamp(g.tension, 0, 100);
         g.progress = clamp(g.progress, 0, 100);
         world.view.tension = g.tension;
         world.view.surge = surging;
         world.view.holding = g.holding;
-        // Fish is pulled toward the angler as progress rises, veering side
-        // to side; surges drag it back out.
+        // Fish is pulled toward the angler as progress rises; cross
+        // and structure moves run sideways hard, bursts drag it back.
         const state = world.getState();
         const player = state.pos;
         const start = g.target ?? g.fightPos;
@@ -1277,16 +1568,20 @@ export function App() {
         );
         const base = start.clone().lerp(anchor, Math.pow(pull, 0.85));
         const side = new THREE.Vector3(Math.cos(state.yaw), 0, -Math.sin(state.yaw));
-        const veer = Math.sin(g.fightElapsed * 1.55) * (1.5 * (1 - pull) + 0.25) * power;
+        let veer = Math.sin(g.fightElapsed * 1.55) * (1.5 * (1 - pull) + 0.25) * power;
+        if (move && (move.id === "cross" || move.id === "structure")) {
+          veer += g.moveDir * move.veer * (correct ? 0.55 : 1.25) * (1 - pull * 0.6);
+        }
         base.addScaledVector(side, veer);
-        if (surging) base.lerp(start, 0.16);
+        if (move?.id === "burst" || move?.id === "final") base.lerp(start, 0.2);
+        else if (surging) base.lerp(start, 0.1);
         base.y = start.y;
         g.fightPos.lerp(base, 1 - Math.exp(-dt * 3.2));
         world.view.fightPos = g.fightPos;
 
-        if (g.tension >= 93) {
+        if (g.tension >= line.snapAt) {
           g.overTension += dt;
-          if (g.overTension > 0.55) {
+          if (g.overTension > 0.55 * diff.snapGrace * rod.cushion) {
             gameAudio.snap();
             endAttempt("snap");
           }
@@ -1294,11 +1589,13 @@ export function App() {
 
         if (g.phase === "reeling" && g.tension <= 6 && g.progress < 96) {
           g.slack += dt;
-          if (g.slack > 1.15) {
+          if (g.slack > 1.15 * diff.slackGrace) {
             gameAudio.escape();
             endAttempt("slack");
           }
-        } else g.slack = Math.max(0, g.slack - dt * 2);
+        } else if (!(move && move.response === "hold" && !g.holding)) {
+          g.slack = Math.max(0, g.slack - dt * 2);
+        }
 
         if (g.phase === "reeling" && g.progress >= 100) {
           world.addRipple(g.fightPos, true);
@@ -1310,6 +1607,8 @@ export function App() {
           world.view.catchT = 0;
           g.holding = false;
           world.view.holding = false;
+          world.view.fightMove = null;
+          g.move = null;
           setPhase("caught");
         }
       }
@@ -1328,7 +1627,8 @@ export function App() {
         setUi((prev) => ({
           ...prev,
           phase: g.phase, charge: g.charge, tension: g.tension, progress: g.progress,
-          surge: g.phase === "reeling" && g.fightElapsed < g.surgeUntil,
+          surge: g.phase === "reeling" && Boolean(g.move && g.move !== "calm"),
+          stamina: g.staminaMax > 0 ? Math.round((g.stamina / g.staminaMax) * 100) : 100,
         }));
       }
     };
@@ -1930,9 +2230,37 @@ export function App() {
           <span className="rounded-full bg-black/45 px-3 py-1.5 text-sm text-white/95 backdrop-blur-sm" aria-label={`当前位置：${ui.spotName}，朝向${cardinal}`}>
             📍 {ui.spotName} · {cardinal}
           </span>
-          <span className="rounded-full bg-black/35 px-2.5 py-1.5 text-xs text-white/75 backdrop-blur-sm" aria-label="游戏版本 V2.2.5 自验收完善">
-            V2.2.5
+          <span className="rounded-full bg-black/35 px-2.5 py-1.5 text-xs text-white/75 backdrop-blur-sm" aria-label="游戏版本 V2.3.0 钓鱼深度">
+            V2.3.0
           </span>
+          <span
+            className="flex items-center gap-1 rounded-full bg-black/45 px-2.5 py-1.5 text-xs text-white/95 backdrop-blur-sm"
+            aria-label={`风：吹向${CARDINALS[Math.round(((ui.heading + ui.windRelDeg) % 360) / 45) % 8]}，风速约 ${ui.windSpeed} 米每秒。箭头是相对你朝向的风向`}
+            title="风向（箭头相对你的朝向）与风速：风会吹偏落点，重饵更抗风"
+          >
+            <span
+              aria-hidden
+              className="inline-block text-sm leading-none text-[#a8d8e8] transition-transform duration-500"
+              style={{ transform: `rotate(${ui.windRelDeg}deg)` }}
+            >
+              ↑
+            </span>
+            <span aria-hidden className="flex items-end gap-[2px]">
+              {[0, 1, 2, 3].map((i) => (
+                <span
+                  key={i}
+                  className={`w-[3px] rounded-sm ${ui.windSpeed >= 1.2 + i * 1.3 ? "bg-[#a8d8e8]" : "bg-white/25"}`}
+                  style={{ height: `${5 + i * 3}px` }}
+                />
+              ))}
+            </span>
+            {ui.windSpeed.toFixed(1)}m/s
+          </span>
+          {save.restedCasts > 0 && (
+            <span className="rounded-full bg-[#7a4a1e]/80 px-2.5 py-1.5 text-xs text-[#ffe9c4] backdrop-blur-sm" aria-label={`篝火休息增益：还剩 ${save.restedCasts} 次抛竿`}>
+              🔥×{save.restedCasts}
+            </span>
+          )}
           <div className="ml-auto flex flex-wrap items-center gap-1.5">
             <div className="pointer-events-auto flex overflow-hidden rounded-full bg-black/45 backdrop-blur-sm" role="group" aria-label="选择季节">
               {SEASON_OPTIONS.map((opt) => (
@@ -2122,6 +2450,22 @@ export function App() {
               <div className="h-1.5 overflow-hidden rounded-full bg-black/55">
                 <div className="h-full rounded-full bg-[#a8d8a8]" style={{ width: `${ui.progress}%` }} />
               </div>
+              <div className="h-1 overflow-hidden rounded-full bg-black/45" aria-hidden>
+                <div className="h-full rounded-full bg-[#e8b44a]/85 transition-[width] duration-300" style={{ width: `${ui.stamina}%` }} />
+              </div>
+            </div>
+          )}
+
+          {phase === "idle" && ui.campDist < 4.6 && (
+            <div className="mb-2 flex justify-center">
+              <button
+                type="button"
+                aria-label="在篝火边烤鱼休息，接下来 3 次抛竿咬口更快、溜鱼更稳"
+                className="pointer-events-auto rounded-full bg-[#7a4a1e]/92 px-5 py-2.5 text-sm font-semibold text-[#ffe9c4] shadow-lg backdrop-blur-sm"
+                onClick={restAtCampfire}
+              >
+                🔥 篝火边烤鱼休息{save.restedCasts > 0 ? `（增益还剩 ${save.restedCasts} 次）` : ""}
+              </button>
             </div>
           )}
 
@@ -2260,7 +2604,7 @@ export function App() {
       {showTutorial && (
         <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/55 px-4 backdrop-blur-[2px]">
           <div className="catch-pop max-h-[88dvh] w-full max-w-md overflow-y-auto rounded-3xl bg-[var(--surface)] p-6 shadow-2xl">
-            <h2 className="font-display text-2xl font-bold text-[var(--text)]">🌲 森林湖边钓鱼指南 <span className="text-sm font-normal text-[var(--dim)]">V2.2.5 自验收完善</span></h2>
+            <h2 className="font-display text-2xl font-bold text-[var(--text)]">🌲 森林湖边钓鱼指南 <span className="text-sm font-normal text-[var(--dim)]">V2.3.0 钓鱼深度</span></h2>
             <ol className="mt-4 space-y-3 text-[15px] leading-relaxed text-[var(--text)]">
               <li><strong>1. 第一人称探索</strong>：<strong>左键点击地面</strong>人物就自动走过去（金色圆圈是落点，会绕开树木岩石、不到深水，点水面走到最近岸边）；<strong>按住右键拖动</strong>转视角。WASD/方向键与 Shift 小跑是辅助，按下立即接管。手机：点地面移动、拖动转头、摇杆辅助。双手握着鱼竿一直在画面右下，鱼线垂着浮漂。</li>
               <li><strong>2. 水网与钓点</strong>：主湖连着入湖溪流（上游浅滩、瀑布潭、溪口深潭）、湿地芦苇荡、出水口小河和东边林间池塘，木桥小径串联。钓点有溪流入口、湿地边、芦苇湾、荷塘、礁石滩、深水栈道、沉木湾、溪流深潭、出水口、林间池塘，冬季栈道边还有冰钓口。<strong>点右上角小地图放大，点地图任意位置直接定位</strong>（点水面落最近岸边）；钓鱼中打开地图只能看，先收竿再定位。</li>
@@ -2296,11 +2640,14 @@ export function App() {
                 </span>
                 鱼试探时浮漂只轻点、鱼线微微抖，别急；浮漂明显下沉斜拉、鱼线瞬间绷直持续抖、竿尖被压弯时，立刻<strong>左键提竿</strong>。太早惊鱼、太晚脱钩。
               </li>
-              <li><strong>6. 溜鱼</strong>：<strong>按住左键收线</strong>、松开放松，左右滑动鼠标（或 A/D）控制竿向。主要看竿弯和鱼线：线越直、竿越弯，张力越高，它发力时松线防断线；线垂下来太松，别松太久免得脱钩。钓上后鱼会沿鱼线拉到你面前，点按钮收鱼或放生。</li>
-              <li><strong>7. 观察动物</strong>：鹿群在东边林间空地，野兔、松鼠、鸟群、苍鹭、野鸭、青蛙、晒背的锦龟、林边的赤狐、枝头的仓鸮都在活动。<strong>只有动物真正进入你的视野、持续看见约半秒</strong>，观察提示和生态图鉴才记录——提示出现时动物就在画面里，小地图还会短暂标出金色方向点。点击可见的动物或准星对准按 E 也能互动。</li>
-              <li><strong>8. 四季与生态</strong>：右上角可切换<strong>春夏秋冬、时段、天气（含雾）</strong>，季节和时段也会缓慢自动轮换（设置里可关、可调速）。春季溪流涨水野花开、夏季荷花蜻蜓多、秋季落叶满溪、冬季湖面薄冰可去栈道冰洞冰钓。鹿群、野兔、松鼠、鸟群、野鸭、锦龟、赤狐、仓鸮都有自己的作息：清晨鸟鸣、雨天蛙鸣、夜里猫头鹰、冬季苍鹭和乌龟不见踪影。真正看见动物才记入<strong>生态观察图鉴</strong>；水下鱼影越密，咬口越快。</li>
+              <li><strong>6. 溜鱼挣扎</strong>：每种鱼挣扎方式不同，全靠看竿弯、线抖和水花判断，没有文字提示。<strong>爆冲/钻底/近岸最后一冲</strong>（竿尖被猛地压下、线绷到发抖、水花大或鱼影沉下去）：<strong>松线</strong>让它冲，硬拉必断。<strong>跃水洗鳃/翻滚</strong>（鱼跳出水面摇头、侧身翻滚）：<strong>稳住收线</strong>别松，松线就脱钩。<strong>横冲/绕桩钻草</strong>（鱼往一侧窜、竿向侧弯）：<strong>左右滑鼠标或 A/D 把竿带向它冲的方向</strong>牵引，反着拉会被它钻进沉木水草挂底。下方三条细条依次是张力、收线进度、鱼的体力（金色）——体力耗尽它就老实了，大鱼接近岸边还会最后一冲。应对对了体力掉得快，应对错了断线、脱钩或挂底。</li>
+              <li><strong>7. 风与水流</strong>：顶部风向标箭头是相对你朝向的风向，格子是风速。风会把饵吹偏——看草木摆动幅度、落叶飘向和浮漂漂移也能判断。轻饵（面包屑）最怕风，重饵（拟饵/玉米）抗风；雨天落点更散。溪流里浮漂会被水流带向下游，<strong>抛在目标结构的上游、上风侧</strong>，让饵漂进鱼嘴边；漂进沉木密草中心会挂底。</li>
+              <li><strong>8. 竿线饵搭配</strong>：钓具页选<strong>竿</strong>（溪流短竿精准护线、通用中竿均衡、远投硬竿抛远控鱼）、<strong>线</strong>（0.8 号细线隐蔽、稀有鱼更敢咬但易断；2.5 号大力线硬拉大鱼但咬口差）、<strong>饵</strong>（重量抗风、大小配鱼嘴、腥味招底栖鱼）。搭配不当就咬口差、抛不准或断线；图鉴里每种鱼都标了推荐搭配。设置里可切<strong>休闲/标准/硬核</strong>难度（默认标准）。</li>
+              <li><strong>9. 观察动物</strong>：鹿群在东边林间空地，野兔、松鼠、鸟群、苍鹭、野鸭、青蛙、晒背的锦龟、林边的赤狐、枝头的仓鸮都在活动。<strong>只有动物真正进入你的视野、持续看见约半秒</strong>，观察提示和生态图鉴才记录——提示出现时动物就在画面里，小地图还会短暂标出金色方向点。点击可见的动物或准星对准按 E 也能互动。</li>
+              <li><strong>10. 四季与生态</strong>：右上角可切换<strong>春夏秋冬、时段、天气（含雾）</strong>，季节和时段也会缓慢自动轮换（设置里可关、可调速）。春季溪流涨水野花开、夏季荷花蜻蜓多、秋季落叶满溪、冬季湖面薄冰可去栈道冰洞冰钓。鹿群、野兔、松鼠、鸟群、野鸭、锦龟、赤狐、仓鸮都有自己的作息：清晨鸟鸣、雨天蛙鸣、夜里猫头鹰、冬季苍鹭和乌龟不见踪影。真正看见动物才记入<strong>生态观察图鉴</strong>；水下鱼影越密，咬口越快。</li>
               <li><strong>视角</strong>：<strong>右键拖动转视角</strong>始终可用；支持指针锁定时可点「锁定视角」用鼠标直接转，不支持时按钮就是「拖动转视角」，按住左键或右键拖动画面即可，不会报错。</li>
-              <li><strong>小贴士</strong>：黄昏鲈鱼活跃、夜里鲶鱼出没、雨天水略浑但鱼口更好、冬季薄冰下结构隐约可见、虹鳟相对活跃。图鉴标注每种鱼的季节与栖息偏好；设置里可调画质与生态流转。</li>
+              <li><strong>营地</strong>：出生点空地有篝火和一只橘猫，走近点「篝火边烤鱼休息」，接下来 3 次抛竿咬口更快、溜鱼更稳；夜里抬头能看到银河。</li>
+              <li><strong>小贴士</strong>：黄昏鲈鱼活跃、夜里鲶鱼出没、雨天水略浑但鱼口更好、冬季薄冰下结构隐约可见、虹鳟相对活跃。图鉴标注每种鱼的季节、栖息与搭配偏好；设置里可调难度、画质与生态流转。</li>
             </ol>
             <button
               type="button"
@@ -2363,6 +2710,7 @@ export function App() {
                             季节偏好：{SEASON_OPTIONS.map((opt) => `${opt.icon}${fish.seasonWeights[opt.id] >= 1.35 ? "旺" : fish.seasonWeights[opt.id] >= 0.95 ? "平" : "淡"}`).join(" ")}
                           </p>
                           <p className="mt-1 text-xs text-[var(--dim)]">栖息：{fish.habitatLabel}</p>
+                          <p className="mt-1 text-xs text-[var(--dim)]">搭配：{speciesGearAdvice(fish)}</p>
                           {entry ? (
                             <p className="mt-1 text-xs text-[var(--dim)]">钓获 {entry.count} 条 · 最大 {entry.maxWeight.toFixed(2)} kg</p>
                           ) : (
@@ -2477,6 +2825,114 @@ export function App() {
 
               {panel === "gear" && (
                 <div className="space-y-4">
+                  <div className="rounded-2xl bg-[#1d3b2a]/10 px-4 py-3 dark:bg-white/10">
+                    <p className="font-display text-base font-bold text-[var(--text)]">
+                      当前搭配：{rodType(save.rodTypeId).name} · {lineType(save.lineId).name}（{lineType(save.lineId).gauge}）· {BAITS.find((b) => b.id === save.baitId)?.name}
+                      <span className="ml-2 text-sm font-normal text-[var(--dim)]">{difficultyParams(save.difficulty).label}难度</span>
+                    </p>
+                    <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+                      {comboAdvice(rodType(save.rodTypeId), lineType(save.lineId), save.baitId)}
+                    </p>
+                    <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-[var(--dim)] sm:grid-cols-4">
+                      {([
+                        ["抛投距离", rodType(save.rodTypeId).castMul],
+                        ["落点精度", rodType(save.rodTypeId).accuracy * Math.sqrt(BAIT_PHYSICS[save.baitId].weightG / 8)],
+                        ["隐蔽性", lineType(save.lineId).stealth],
+                        ["拉力控鱼", rodType(save.rodTypeId).power * lineType(save.lineId).strength],
+                      ] as const).map(([label, value]) => (
+                        <span key={label}>
+                          {label}
+                          <span className="mt-0.5 block h-1.5 overflow-hidden rounded-full bg-black/10 dark:bg-white/15">
+                            <span className="block h-full rounded-full bg-[#7fb5a8]" style={{ width: `${Math.min(100, value * 62)}%` }} />
+                          </span>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <h3 className="font-display text-lg font-bold text-[var(--text)]">钓竿（长度 · 硬度 · 调性）</h3>
+                    <div className="mt-2 space-y-2">
+                      {ROD_TYPES.map((rod) => {
+                        const unlocked = save.unlockedRodTypes.includes(rod.id);
+                        const selected = save.rodTypeId === rod.id;
+                        return (
+                          <div key={rod.id} className="flex items-center gap-3 rounded-2xl bg-black/5 px-4 py-3 dark:bg-white/10">
+                            <div className="min-w-0 flex-1">
+                              <p className="font-medium text-[var(--text)]">{rod.name} <span className="text-sm font-normal text-[var(--dim)]">{rod.lengthM}m · {rod.action}</span></p>
+                              <p className="text-sm text-[var(--dim)]">{rod.desc}</p>
+                            </div>
+                            {unlocked ? (
+                              <button
+                                type="button"
+                                aria-label={`使用钓竿${rod.name}`}
+                                aria-pressed={selected}
+                                className={`shrink-0 rounded-full px-4 py-2 text-sm font-semibold ${selected ? "bg-[var(--accent)] text-[var(--on-accent)]" : "bg-black/10 text-[var(--text)] dark:bg-white/15"}`}
+                                onClick={() => updateSave((prev) => ({ ...prev, rodTypeId: rod.id }))}
+                              >
+                                {selected ? "使用中" : "使用"}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                aria-label={`用 ${rod.cost} 积分解锁钓竿${rod.name}`}
+                                className="shrink-0 rounded-full bg-[#e8b44a] px-4 py-2 text-sm font-semibold text-[#3a2a08] disabled:opacity-50"
+                                disabled={save.points < rod.cost}
+                                onClick={() => {
+                                  updateSave((prev) => ({ ...prev, points: prev.points - rod.cost, unlockedRodTypes: [...prev.unlockedRodTypes, rod.id], rodTypeId: rod.id }));
+                                  toast(`解锁钓竿：${rod.name}`, "reward");
+                                  gameAudio.reward();
+                                }}
+                              >
+                                🔒 {rod.cost} 分解锁
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <div>
+                    <h3 className="font-display text-lg font-bold text-[var(--text)]">鱼线（号数 · 拉力 · 隐蔽）</h3>
+                    <div className="mt-2 space-y-2">
+                      {LINE_TYPES.map((line) => {
+                        const unlocked = save.unlockedLines.includes(line.id);
+                        const selected = save.lineId === line.id;
+                        return (
+                          <div key={line.id} className="flex items-center gap-3 rounded-2xl bg-black/5 px-4 py-3 dark:bg-white/10">
+                            <div className="min-w-0 flex-1">
+                              <p className="font-medium text-[var(--text)]">{line.name} <span className="text-sm font-normal text-[var(--dim)]">{line.gauge}</span></p>
+                              <p className="text-sm text-[var(--dim)]">{line.desc}</p>
+                            </div>
+                            {unlocked ? (
+                              <button
+                                type="button"
+                                aria-label={`使用鱼线${line.name}`}
+                                aria-pressed={selected}
+                                className={`shrink-0 rounded-full px-4 py-2 text-sm font-semibold ${selected ? "bg-[var(--accent)] text-[var(--on-accent)]" : "bg-black/10 text-[var(--text)] dark:bg-white/15"}`}
+                                onClick={() => updateSave((prev) => ({ ...prev, lineId: line.id }))}
+                              >
+                                {selected ? "使用中" : "使用"}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                aria-label={`用 ${line.cost} 积分解锁鱼线${line.name}`}
+                                className="shrink-0 rounded-full bg-[#e8b44a] px-4 py-2 text-sm font-semibold text-[#3a2a08] disabled:opacity-50"
+                                disabled={save.points < line.cost}
+                                onClick={() => {
+                                  updateSave((prev) => ({ ...prev, points: prev.points - line.cost, unlockedLines: [...prev.unlockedLines, line.id], lineId: line.id }));
+                                  toast(`解锁鱼线：${line.name}`, "reward");
+                                  gameAudio.reward();
+                                }}
+                              >
+                                🔒 {line.cost} 分解锁
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
                   <div>
                     <h3 className="font-display text-lg font-bold text-[var(--text)]">鱼饵（当前积分 ⭐ {save.points}）</h3>
                     <div className="mt-2 space-y-2">
@@ -2486,8 +2942,8 @@ export function App() {
                           <div key={bait.id} className="flex items-center gap-3 rounded-2xl bg-black/5 px-4 py-3 dark:bg-white/10">
                             <span className="h-4 w-4 shrink-0 rounded-full" style={{ background: bait.color }} aria-hidden />
                             <div className="min-w-0 flex-1">
-                              <p className="font-medium text-[var(--text)]">{bait.name}</p>
-                              <p className="text-sm text-[var(--dim)]">{bait.desc}</p>
+                              <p className="font-medium text-[var(--text)]">{bait.name} <span className="text-sm font-normal text-[var(--dim)]">{BAIT_PHYSICS[bait.id].weightG}g</span></p>
+                              <p className="text-sm text-[var(--dim)]">{bait.desc} · {BAIT_PHYSICS[bait.id].label}</p>
                             </div>
                             {unlocked ? (
                               <button
@@ -2553,6 +3009,27 @@ export function App() {
 
               {panel === "settings" && (
                 <div className="space-y-3">
+                  <div className="rounded-2xl bg-black/5 px-4 py-3 dark:bg-white/10">
+                    <p className="font-medium text-[var(--text)]">钓鱼难度</p>
+                    <p className="text-sm text-[var(--dim)]">{difficultyParams(save.difficulty).desc}</p>
+                    <div className="mt-2 flex gap-1.5" role="group" aria-label="选择钓鱼难度">
+                      {DIFFICULTIES.map((d) => (
+                        <button
+                          key={d.id}
+                          type="button"
+                          aria-label={`难度：${d.label}，${d.desc}`}
+                          aria-pressed={save.difficulty === d.id}
+                          className={`rounded-full px-4 py-2 text-sm font-semibold ${save.difficulty === d.id ? "bg-[var(--accent)] text-[var(--on-accent)]" : "bg-black/10 text-[var(--text)] dark:bg-white/15"}`}
+                          onClick={() => updateSave((prev) => ({ ...prev, difficulty: d.id }))}
+                        >
+                          {d.label}
+                        </button>
+                      ))}
+                    </div>
+                    <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
+                      难度影响风偏与散布、浮漂漂移、鱼的挣扎强度、提竿窗口和搭配容错；随时可切换，不影响存档与图鉴。
+                    </p>
+                  </div>
                   <div className="flex items-center justify-between rounded-2xl bg-black/5 px-4 py-3 dark:bg-white/10">
                     <div>
                       <p className="font-medium text-[var(--text)]">声音</p>

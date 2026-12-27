@@ -225,6 +225,9 @@ export const ACHIEVEMENTS: Achievement[] = [
   { id: "collector", name: "图鉴大师", desc: "解锁全部 12 种鱼", reward: 400 },
   { id: "ecologist", name: "生态观察者", desc: "记录 8 种生态观察条目", reward: 160 },
   { id: "four_seasons", name: "四季湖边", desc: "亲历春、夏、秋、冬四季景象", reward: 240 },
+  { id: "fine_line_big", name: "细线擒大鱼", desc: "用 0.8 号细线钓起一条 2kg 以上的鱼", reward: 220 },
+  { id: "hardcore_big", name: "硬核猎手", desc: "硬核难度下钓起一条稀有或更珍贵的鱼", reward: 260 },
+  { id: "campfire", name: "篝火晚餐", desc: "在湖边营地篝火边烤鱼休息一次", reward: 60 },
 ];
 
 

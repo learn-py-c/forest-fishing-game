@@ -1,15 +1,18 @@
 {
   "name": "forest-fishing-game",
-  "version": "2.2.5",
+  "version": "2.3.0",
   "private": true,
   "type": "module",
-  "description": "\u5468\u672b\u4f11\u95f2\u7684 3D \u68ee\u6797\u9493\u9c7c\u6e38\u620f\uff1a\u7b2c\u4e00\u4eba\u79f0\u63a2\u7d22\u3001\u56db\u5b63\u663c\u591c\u751f\u6001\u3001\u6c34\u7f51\u4e0e\u6c34\u4e0b\u7ed3\u6784\u300112 \u79cd\u9c7c\u6309\u9c7c\u79cd\u533a\u5206\u4e0a\u9c7c\u52a8\u753b\u3002",
+  "description": "周末休闲的 3D 森林钓鱼游戏：第一人称探索、四季昼夜生态、水网与水下结构、环境干扰抛投、按鱼种区分的溜鱼挣扎、竿线饵搭配与三档难度。",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host --port 4173",
     "typecheck": "tsc --noEmit",
-    "postinstall": "node scripts/decode-assets.mjs"
+    "postinstall": "node scripts/decode-assets.mjs",
+    "electron": "electron .",
+    "dist": "npm run build && electron-builder --win portable",
+    "dist:dir": "npm run build && electron-builder --win dir"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.100.10",
@@ -25,6 +28,36 @@
     "@vitejs/plugin-react": "^4.4.1",
     "tailwindcss": "^4.1.13",
     "typescript": "^5.6.3",
-    "vite": "^6.3.5"
+    "vite": "^6.3.5",
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "main": "electron/main.cjs",
+  "build": {
+    "appId": "com.forestfishing.game",
+    "productName": "森林钓鱼游戏",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.png",
+      "artifactName": "ForestFishing-${version}-portable.exe"
+    },
+    "portable": {
+      "artifactName": "ForestFishing-${version}-portable.exe"
+    }
   }
 }

@@ -19,7 +19,8 @@ import groundGrassColorUrl from "../assets/textures/ground-grass-color.jpg";
 import groundGrassNormalUrl from "../assets/textures/ground-grass-normal.jpg";
 import { WATER_STRUCTURES, habitatAt, type HabitatInfo } from "./habitat";
 import { Animals } from "./animals";
-import { DEFAULT_FISH_ANIM, FISH_ANIM, FISH_MODEL_MAP, detectSoftwareGL, isMobileDevice, modelBounds, modelParts, type FishAnimProfile, type ModelLibrary } from "./models";
+import { DEFAULT_FISH_ANIM, FISH_ANIM, FISH_MODEL_MAP, detectSoftwareGL, isMobileDevice, modelBounds, modelParts, placeModel, type FishAnimProfile, type ModelLibrary } from "./models";
+import type { MoveId } from "./fishing";
 import type { RodSkin, Season, TimeOfDay, Weather } from "./data";
 
 export type SpotId =
@@ -100,6 +101,12 @@ export interface FishingView {
   catchSpecies: { id?: string; body: string; belly: string; fin: string; shape: string; lengthCm: number } | null;
   baitColor: string;
   rodSkin: RodSkin;
+  /** V2.3.0 struggle move currently driving the fish presentation. */
+  fightMove: MoveId | null;
+  /** lateral run direction of cross/structure moves (-1 left, +1 right) */
+  fightDir: number;
+  /** campfire grill animation (resting at the camp) */
+  grilling: boolean;
 }
 
 export interface WorldHooks {
@@ -109,6 +116,8 @@ export interface WorldHooks {
 }
 
 export const ICE_HOLE = { x: 33.8, z: -43.2 };
+/** V2.3.0 lakeside camp: stone fire ring in the spawn clearing. */
+export const CAMPFIRE = { x: 5.2, z: 22.6 };
 
 const clamp = THREE.MathUtils.clamp;
 const lerp = THREE.MathUtils.lerp;
@@ -474,12 +483,16 @@ function seasonAdjusted(base: EnvPreset, season: Season): EnvPreset {
 
 // ---------- Shared helpers ----------
 
+/** Shared wind amplitude: setWind() scales every swaying material. */
+const WIND_AMP = { value: 1 };
+
 function windify(mat: THREE.MeshStandardMaterial, strength: number, heightRef: number, uniforms: { value: number }[]) {
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uTime = { value: 0 };
+    shader.uniforms.uWindAmp = WIND_AMP;
     uniforms.push(shader.uniforms.uTime as { value: number });
     shader.vertexShader = shader.vertexShader
-      .replace("#include <common>", "#include <common>\nuniform float uTime;")
+      .replace("#include <common>", "#include <common>\nuniform float uTime;\nuniform float uWindAmp;")
       .replace(
         "#include <begin_vertex>",
         `#include <begin_vertex>
@@ -496,10 +509,10 @@ function windify(mat: THREE.MeshStandardMaterial, strength: number, heightRef: n
                      + 0.55 * sin(uTime * 2.6 + ipos.x * 0.9 - ipos.z * 0.6);
           float flutter = sin(uTime * 5.1 + ipos.x * 1.7 + position.x * 3.1 + position.y * 2.3)
                         * sin(uTime * 3.7 - ipos.z * 1.3 + position.z * 2.6);
-          transformed.x += sway * ${strength.toFixed(3)} * hFac
-                         + flutter * ${(strength * 0.34).toFixed(3)} * hFac * hFac;
-          transformed.z += sway * ${(strength * 0.62).toFixed(3)} * hFac
-                         + flutter * ${(strength * 0.22).toFixed(3)} * hFac * hFac;
+          transformed.x += (sway * ${strength.toFixed(3)} * hFac
+                         + flutter * ${(strength * 0.34).toFixed(3)} * hFac * hFac) * uWindAmp;
+          transformed.z += (sway * ${(strength * 0.62).toFixed(3)} * hFac
+                         + flutter * ${(strength * 0.22).toFixed(3)} * hFac * hFac) * uWindAmp;
           transformed.y += flutter * ${(strength * 0.12).toFixed(3)} * hFac;
         }`,
       );
@@ -726,6 +739,16 @@ export class World3D {
   private snow: THREE.Points | null = null;
   private lotusBlooms: THREE.Group[] = [];
   private stars: THREE.Points;
+  private milkyWay: THREE.Points | null = null;
+  // V2.3.0 wind + camp
+  private windState = { x: 0.6, z: -0.8, speed: 1.6, deg: 55 };
+  private campGroup: THREE.Group | null = null;
+  private campLight: THREE.PointLight | null = null;
+  private campFlames: THREE.Sprite[] = [];
+  private campEmbers: THREE.Points | null = null;
+  private campGrill: THREE.Group | null = null;
+  private catGroup: THREE.Group | null = null;
+  private catState = { mode: "sit" as "sit" | "pounce" | "return", t: 0, next: 9, from: new THREE.Vector3(), to: new THREE.Vector3() };
   private fireflies: THREE.Points;
   private rain: THREE.LineSegments;
   private lanternLight: THREE.PointLight;
@@ -920,6 +943,29 @@ export class World3D {
       }));
       this.stars.frustumCulled = false;
       this.scene.add(this.stars);
+      // V2.3.0 milky way: a dense diagonal band of faint stars with a
+      // brighter core, visible on clear nights (opacity follows the
+      // same env "stars" factor as the star field).
+      const mn = 1500;
+      const mpos = new Float32Array(mn * 3);
+      const tilt = 0.62;
+      for (let i = 0; i < mn; i++) {
+        const a = this.rnd() * Math.PI * 2;
+        const band = (this.rnd() + this.rnd() + this.rnd() - 1.5) / 1.5; // -1..1, denser core
+        const e = Math.asin(clamp(Math.sin(a) * Math.sin(tilt) + band * 0.16, -0.98, 0.98));
+        const r = 488;
+        mpos[i * 3] = Math.cos(a) * Math.cos(e) * r;
+        mpos[i * 3 + 1] = Math.abs(Math.sin(e)) * r * 0.92 + 18;
+        mpos[i * 3 + 2] = Math.sin(a) * Math.cos(e) * r;
+      }
+      const mgeo = new THREE.BufferGeometry();
+      mgeo.setAttribute("position", new THREE.BufferAttribute(mpos, 3));
+      this.milkyWay = new THREE.Points(mgeo, new THREE.PointsMaterial({
+        color: "#cfdcff", size: 1.15, sizeAttenuation: false, transparent: true,
+        opacity: 0, fog: false, depthWrite: false, blending: THREE.AdditiveBlending,
+      }));
+      this.milkyWay.frustumCulled = false;
+      this.scene.add(this.milkyWay);
     }
 
     // Clouds
@@ -951,6 +997,7 @@ export class World3D {
     this.buildReflections(treePositions);
     this.buildUnderwaterStructures();
     this.buildDockAndProps();
+    this.buildCamp();
     this.buildOcclusionProxies();
     this.buildParticles();
 
@@ -1107,6 +1154,7 @@ export class World3D {
       nibbleStrength: 0, biteStrength: 0,
       tension: 0, holding: false, surge: false, fightPos: null, catchT: 0,
       catchSpecies: null, baitColor: "#b5654a", rodSkin,
+      fightMove: null, fightDir: 1, grilling: false,
     };
 
     this.pos.y = terrainHeight(this.pos.x, this.pos.z);
@@ -4321,6 +4369,173 @@ export class World3D {
     }
   }
 
+
+  /**
+   * V2.3.0 lakeside camp: the stone fire ring in the spawn clearing
+   * is lit — flickering flame sprites, rising embers, a warm point
+   * light, seat logs, a grill skewer, and the downloaded CC0 tabby
+   * cat sitting by the fire (occasionally pouncing at a butterfly).
+   * All cheap: ~10 sprites + 40 ember points + one 6.5k-tri model,
+   * distance-culled beyond 55m.
+   */
+  private buildCamp() {
+    const group = new THREE.Group();
+    const fx = CAMPFIRE.x;
+    const fz = CAMPFIRE.z;
+    const fh = terrainHeight(fx, fz);
+    const darkWood = new THREE.MeshStandardMaterial({ map: woodTexture(777), color: "#8a6a4a", roughness: 0.9 });
+    // Seat logs around the fire.
+    for (const [lx, lz, rot] of [[fx - 1.7, fz + 0.4, 0.4], [fx + 0.3, fz + 1.9, Math.PI / 2 + 0.2], [fx + 1.8, fz - 0.5, -0.5]] as const) {
+      const log = new THREE.Mesh(new THREE.CylinderGeometry(0.17, 0.19, 2.1, 10), darkWood);
+      log.rotation.z = Math.PI / 2;
+      log.rotation.y = rot;
+      log.position.set(lx, terrainHeight(lx, lz) + 0.18, lz);
+      log.castShadow = true;
+      log.receiveShadow = true;
+      group.add(log);
+      this.colliders.push({ x: lx, z: lz, r: 0.55 });
+    }
+    // Glowing ember bed.
+    const bed = new THREE.Mesh(
+      new THREE.CircleGeometry(0.52, 18),
+      new THREE.MeshBasicMaterial({ color: "#ff7a2e", transparent: true, opacity: 0.85 }),
+    );
+    bed.rotation.x = -Math.PI / 2;
+    bed.position.set(fx, fh + 0.14, fz);
+    group.add(bed);
+    // Flame sprites (additive soft discs, flicker in updateEffects).
+    const flameTex = softDiscTexture();
+    const flameDefs: [string, number, number][] = [
+      ["#ff6a1e", 0.95, 0.52], ["#ff9a2e", 0.72, 0.66], ["#ffc94a", 0.48, 0.8], ["#fff0b0", 0.26, 0.92],
+    ];
+    this.campFlames = flameDefs.map(([color, scale, y]) => {
+      const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: flameTex, color, transparent: true, opacity: 0.75,
+        depthWrite: false, blending: THREE.AdditiveBlending,
+      }));
+      sprite.position.set(fx, fh + y, fz);
+      sprite.scale.set(scale, scale * 1.5, 1);
+      sprite.userData.baseScale = scale;
+      sprite.userData.baseY = fh + y;
+      group.add(sprite);
+      return sprite;
+    });
+    // Rising embers.
+    {
+      const n = 42;
+      const positions = new Float32Array(n * 3);
+      for (let i = 0; i < n; i++) {
+        positions[i * 3] = fx + (this.rnd() - 0.5) * 0.5;
+        positions[i * 3 + 1] = fh + 0.3 + this.rnd() * 1.7;
+        positions[i * 3 + 2] = fz + (this.rnd() - 0.5) * 0.5;
+      }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+      this.campEmbers = new THREE.Points(geo, new THREE.PointsMaterial({
+        map: flameTex, color: "#ffb04a", size: 0.045, transparent: true,
+        opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending,
+      }));
+      group.add(this.campEmbers);
+    }
+    this.campLight = new THREE.PointLight(0xff8a3a, 14, 13, 1.9);
+    this.campLight.position.set(fx, fh + 0.9, fz);
+    group.add(this.campLight);
+    // Grill: forked sticks + skewer with a fish, turns while resting.
+    const grill = new THREE.Group();
+    for (const dx of [-0.42, 0.42]) {
+      const stick = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.03, 0.85, 7), darkWood);
+      stick.position.set(dx, 0.4, 0);
+      stick.rotation.z = dx > 0 ? -0.18 : 0.18;
+      grill.add(stick);
+    }
+    const skewer = new THREE.Group();
+    const rodMesh = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.012, 0.012, 1.15, 6),
+      new THREE.MeshStandardMaterial({ color: "#9aa4a8", roughness: 0.35, metalness: 0.8 }),
+    );
+    rodMesh.rotation.z = Math.PI / 2;
+    skewer.add(rodMesh);
+    const grillFish = new THREE.Mesh(
+      new THREE.SphereGeometry(0.16, 14, 10),
+      new THREE.MeshStandardMaterial({ color: "#c98a4a", roughness: 0.55 }),
+    );
+    grillFish.scale.set(1.9, 0.72, 0.42);
+    skewer.add(grillFish);
+    const tailFin = new THREE.Mesh(
+      new THREE.ConeGeometry(0.09, 0.18, 8),
+      new THREE.MeshStandardMaterial({ color: "#a86a34", roughness: 0.6 }),
+    );
+    tailFin.rotation.z = Math.PI / 2;
+    tailFin.position.x = -0.36;
+    tailFin.scale.z = 0.35;
+    skewer.add(tailFin);
+    skewer.position.y = 0.78;
+    grill.add(skewer);
+    grill.userData.skewer = skewer;
+    grill.position.set(fx, fh, fz);
+    grill.rotation.y = 0.6;
+    group.add(grill);
+    this.campGrill = grill;
+    // The camp cat (downloaded CC0 tabby, sitting pose).
+    const catModel = this.models?.get("animal-cat");
+    if (catModel) {
+      const cat = placeModel(catModel, 0.44);
+      const cx = fx + 2.15;
+      const cz = fz - 1.7;
+      cat.position.set(cx, terrainHeight(cx, cz), cz);
+      cat.rotation.y = Math.atan2(fx - cx, fz - cz) + Math.PI;
+      cat.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.isMesh) mesh.castShadow = true;
+      });
+      group.add(cat);
+      this.catGroup = cat;
+      this.catState.from.copy(cat.position);
+      this.catState.to.copy(cat.position);
+    }
+    this.scene.add(group);
+    this.campGroup = group;
+  }
+
+  /** V2.3.0: App drives the wind; world shows it (sway, leaves, fire). */
+  setWind(x: number, z: number, speed: number, deg: number) {
+    this.windState = { x, z, speed, deg };
+    WIND_AMP.value = clamp(0.45 + speed * 0.22, 0.45, 1.9);
+  }
+
+  /**
+   * Surface current at a point (V2.3.0): stream/outflow ribbons carry
+   * the bobber downstream; the lake itself only drifts with the wind
+   * (handled by the caller). Speed in m/s along the ribbon tangent.
+   */
+  currentAt(x: number, z: number): { x: number; z: number; speed: number } {
+    const seasonK = this.season === "spring" ? 1.5 : this.season === "winter" ? 0.55 : 1;
+    const rainK = this.weather === "rain" ? 1.35 : 1;
+    const probe = (
+      samples: THREE.Vector3[], curve: THREE.CatmullRomCurve3, base: number,
+    ): { x: number; z: number; speed: number } | null => {
+      let best = 1e9;
+      let bestI = 0;
+      for (let i = 0; i < samples.length; i++) {
+        const dx = samples[i]!.x - x;
+        const dz = samples[i]!.z - z;
+        const d = dx * dx + dz * dz;
+        if (d < best) { best = d; bestI = i; }
+      }
+      const dist = Math.sqrt(best);
+      if (dist > 3.4) return null;
+      const t = bestI / (samples.length - 1);
+      const tan = curve.getTangent(clamp(t, 0, 1));
+      const len = Math.max(0.001, Math.hypot(tan.x, tan.z));
+      const speed = base * seasonK * rainK * clamp(1.15 - dist / 3.4, 0.25, 1);
+      return { x: (tan.x / len) * speed, z: (tan.z / len) * speed, speed };
+    };
+    return probe(streamSamples, streamCurve, 0.62)
+      ?? probe(outflowSamples, outflowCurve, 0.5)
+      ?? probe(pondOutletSamples, pondOutletCurve, 0.34)
+      ?? { x: 0, z: 0, speed: 0 };
+  }
+
   private buildParticles() {
     // Drifting pollen / dust motes catching the light.
     {
@@ -4966,9 +5181,10 @@ export class World3D {
     (this.baitMesh.material as THREE.MeshStandardMaterial).color.set(this.view.baitColor);
   }
 
-  castTargetFor(power: number): { target: THREE.Vector3; distNorm: number; inWater: boolean } {
+  castTargetFor(power: number, distMul = 1): { target: THREE.Vector3; distNorm: number; inWater: boolean } {
     const onDock = this.onDock(this.pos.x, this.pos.z);
-    const dist = 4.2 + clamp(power, 0, 1) * 11.5 + (onDock ? 2.2 : 0);
+    // V2.3.0 rod length: surf rod reaches farther, stream rod shorter.
+    const dist = (4.2 + clamp(power, 0, 1) * 11.5) * distMul + (onDock ? 2.2 : 0);
     const dirX = -Math.sin(this.yaw);
     const dirZ = -Math.cos(this.yaw);
     const target = new THREE.Vector3(this.pos.x + dirX * dist, 0.03, this.pos.z + dirZ * dist);
@@ -4981,9 +5197,16 @@ export class World3D {
     }
     return {
       target,
-      distNorm: clamp((dist - 4.2) / 13.7, 0, 1),
+      distNorm: clamp((dist / Math.max(0.5, distMul) - 4.2) / 13.7, 0, 1),
       inWater: isWaterAt(target.x, target.z),
     };
+  }
+
+  /** Is this point open water (cast landing check after wind drift)? */
+  isWaterPoint(x: number, z: number): boolean {
+    if (this.season === "winter"
+      && Math.hypot(x - ICE_HOLE.x, z - ICE_HOLE.z) < 4.6) return true;
+    return isWaterAt(x, z);
   }
 
   getState() {
@@ -5051,6 +5274,20 @@ export class World3D {
         ? { x: this.observationMarker.x, z: this.observationMarker.z }
         : null,
       structureCount: WATER_STRUCTURES.length,
+      wind: { ...this.windState },
+      campfire: {
+        x: CAMPFIRE.x, z: CAMPFIRE.z,
+        dist: Math.round(Math.hypot(this.pos.x - CAMPFIRE.x, this.pos.z - CAMPFIRE.z) * 10) / 10,
+        grilling: this.view.grilling,
+      },
+      cat: this.catGroup
+        ? {
+            x: Math.round(this.catGroup.position.x * 10) / 10,
+            z: Math.round(this.catGroup.position.z * 10) / 10,
+            mode: this.catState.mode,
+          }
+        : null,
+      fightMove: this.view.fightMove,
       // V2.2.5 self-acceptance: which species is on the line and the
       // exact animation profile driving it, readable via the probe.
       hookedFish: this.view.catchSpecies
@@ -5343,6 +5580,8 @@ export class World3D {
       snag: { x: 24, z: -20.5, yaw: -0.12, pitch: -0.34 },
       path: { x: -1.5, z: 21, yaw: 0.12, pitch: -0.42 },
       deerAway: { x: 33.5, z: 21.5, yaw: 0.78, pitch: -0.04 },
+      camp: { x: 1.2, z: 25.6, yaw: -0.72, pitch: -0.24 },
+      nightsky: { x: 2, z: -20.5, yaw: 0.5, pitch: 0.62 },
     };
     const pose = poses[name] ?? poses.season!;
     this.stopMoving();
@@ -5875,6 +6114,9 @@ export class World3D {
 
     for (const u of this.windUniforms) u.value = t;
     (this.stars.material as THREE.PointsMaterial).opacity = cur.stars * 0.95;
+    if (this.milkyWay) {
+      (this.milkyWay.material as THREE.PointsMaterial).opacity = cur.stars * 0.62;
+    }
     const ff = this.fireflies.material as THREE.PointsMaterial;
     const fireflySeason = this.season === "summer" ? 1 : this.season === "spring" ? 0.32 : 0;
     ff.opacity = cur.fireflies * fireflySeason * (0.55 + 0.45 * Math.sin(t * 2.3));
@@ -6000,9 +6242,11 @@ export class World3D {
         const fall = ((t * 0.32 + phase[i]!) % 7);
         posAttr.setXYZ(
           i,
-          base[i * 3]! + Math.sin(t * 0.9 + phase[i]! * 3) * 0.85,
+          base[i * 3]! + Math.sin(t * 0.9 + phase[i]! * 3) * 0.85
+            + this.windState.x * fall * this.windState.speed * 0.16,
           base[i * 3 + 1]! - fall,
-          base[i * 3 + 2]! + Math.cos(t * 0.7 + phase[i]! * 2) * 0.7,
+          base[i * 3 + 2]! + Math.cos(t * 0.7 + phase[i]! * 2) * 0.7
+            + this.windState.z * fall * this.windState.speed * 0.16,
         );
       }
       posAttr.needsUpdate = true;
@@ -6018,6 +6262,99 @@ export class World3D {
       );
       (mist.sprite.material as THREE.SpriteMaterial).opacity =
         0.09 + 0.06 * (0.5 + 0.5 * Math.sin(t * 0.8 + mist.phase * 3));
+    }
+    // V2.3.0 camp: flame flicker leans downwind, embers rise, the
+    // grill skewer turns while resting, and the cat occasionally
+    // pounces at an invisible butterfly and trots back.
+    if (this.campGroup) {
+      const campDist = Math.hypot(this.pos.x - CAMPFIRE.x, this.pos.z - CAMPFIRE.z);
+      this.campGroup.visible = campDist < 58;
+      if (this.campGroup.visible) {
+        const flicker = 0.82 + 0.18 * Math.sin(t * 11.3) + 0.12 * Math.sin(t * 23.7 + 1.7);
+        for (let i = 0; i < this.campFlames.length; i++) {
+          const flame = this.campFlames[i]!;
+          const base = flame.userData.baseScale as number;
+          const lean = this.windState.speed * 0.035 * (i + 1);
+          flame.position.x = CAMPFIRE.x + this.windState.x * lean + Math.sin(t * 7 + i * 2.1) * 0.03;
+          flame.position.z = CAMPFIRE.z + this.windState.z * lean + Math.cos(t * 6.2 + i * 1.7) * 0.03;
+          flame.position.y = (flame.userData.baseY as number) + Math.sin(t * 9 + i) * 0.03;
+          flame.scale.set(base * (2 - flicker) * 0.92, base * 1.5 * flicker, 1);
+          (flame.material as THREE.SpriteMaterial).opacity = 0.55 + 0.3 * flicker;
+        }
+        if (this.campLight) {
+          const nightBoost = this.timeOfDay === "night" ? 1.5 : this.timeOfDay === "dusk" ? 1.25 : 0.8;
+          this.campLight.intensity = 13 * flicker * nightBoost;
+        }
+        if (this.campEmbers) {
+          const posAttr = this.campEmbers.geometry.getAttribute("position");
+          const fh = terrainHeight(CAMPFIRE.x, CAMPFIRE.z);
+          for (let i = 0; i < posAttr.count; i++) {
+            let y = posAttr.getY(i) + dt * (0.35 + (i % 5) * 0.09);
+            if (y > fh + 2.1) y = fh + 0.3;
+            posAttr.setY(i, y);
+            posAttr.setX(i, posAttr.getX(i) + (this.windState.x * this.windState.speed * 0.14 + Math.sin(t * 3 + i) * 0.05) * dt);
+            posAttr.setZ(i, posAttr.getZ(i) + (this.windState.z * this.windState.speed * 0.14 + Math.cos(t * 2.6 + i) * 0.05) * dt);
+            if (Math.hypot(posAttr.getX(i) - CAMPFIRE.x, posAttr.getZ(i) - CAMPFIRE.z) > 1.6) {
+              posAttr.setX(i, CAMPFIRE.x + (this.rnd() - 0.5) * 0.4);
+              posAttr.setZ(i, CAMPFIRE.z + (this.rnd() - 0.5) * 0.4);
+              posAttr.setY(i, fh + 0.3);
+            }
+          }
+          posAttr.needsUpdate = true;
+        }
+        if (this.campGrill) {
+          const skewer = this.campGrill.userData.skewer as THREE.Group;
+          if (this.view.grilling) skewer.rotation.x += dt * 1.6;
+        }
+        if (this.catGroup) {
+          const cat = this.catState;
+          cat.t += dt;
+          if (cat.mode === "sit") {
+            // Breathing + ear-twitch head tilt; tail is part of the
+            // static model, so the whole cat sways very slightly.
+            this.catGroup.rotation.z = Math.sin(t * 1.4) * 0.012;
+            this.catGroup.scale.y = 1 + Math.sin(t * 2.2) * 0.008;
+            if (cat.t > cat.next && this.timeOfDay !== "night") {
+              cat.mode = "pounce";
+              cat.t = 0;
+              cat.from.copy(this.catGroup.position);
+              const a = this.rnd() * Math.PI * 2;
+              const tx = CAMPFIRE.x + Math.cos(a) * (2.6 + this.rnd() * 1.6);
+              const tz = CAMPFIRE.z + Math.sin(a) * (2.6 + this.rnd() * 1.6);
+              cat.to.set(tx, terrainHeight(tx, tz), tz);
+              this.catGroup.rotation.y = Math.atan2(cat.to.x - cat.from.x, cat.to.z - cat.from.z) + Math.PI;
+            }
+          } else if (cat.mode === "pounce") {
+            const k = clamp(cat.t / 0.85, 0, 1);
+            this.catGroup.position.lerpVectors(cat.from, cat.to, k);
+            this.catGroup.position.y = lerp(cat.from.y, cat.to.y, k) + Math.sin(k * Math.PI) * 0.42;
+            this.catGroup.rotation.x = Math.sin(k * Math.PI) * -0.35;
+            if (k >= 1) { cat.mode = "return"; cat.t = 0; }
+          } else {
+            // Trot back to the fireside spot with a little bounce.
+            const home = cat.from;
+            const cur = this.catGroup.position;
+            const dx = home.x - cur.x;
+            const dz = home.z - cur.z;
+            const dist = Math.hypot(dx, dz);
+            if (dist < 0.08) {
+              cur.copy(home);
+              this.catGroup.rotation.x = 0;
+              this.catGroup.rotation.y = Math.atan2(CAMPFIRE.x - home.x, CAMPFIRE.z - home.z) + Math.PI;
+              cat.mode = "sit";
+              cat.t = 0;
+              cat.next = 11 + this.rnd() * 16;
+            } else {
+              const step = Math.min(dist, dt * 1.15);
+              cur.x += (dx / dist) * step;
+              cur.z += (dz / dist) * step;
+              cur.y = terrainHeight(cur.x, cur.z) + Math.abs(Math.sin(t * 9)) * 0.045;
+              this.catGroup.rotation.y = Math.atan2(dx, dz) + Math.PI;
+              this.catGroup.rotation.x = 0;
+            }
+          }
+        }
+      }
     }
     this.updateDriftLeaves(dt, t);
     // Flow ripples: stream mouth, plunge pool, outflow and around
@@ -6069,8 +6406,20 @@ export class World3D {
       bendTarget = (0.2 + view.biteStrength * 0.52) + Math.sin(t * 46) * 0.075 * view.biteStrength;
       bendDirTarget.set(0.04, -0.78, -0.22);
     } else if (phase === "reeling") {
-      bendTarget = 0.34 + (view.tension / 100) * 0.98 + (view.surge ? Math.sin(t * 21) * 0.1 : 0);
-      bendDirTarget.set(0.03, -0.72, -0.3);
+      // Rod bend reads the struggle move: burst/final haul the tip
+      // down hard, dive pulls deep and steady, cross bends sideways.
+      const move = view.fightMove;
+      const moveBend = move === "burst" || move === "final" ? 0.34
+        : move === "dive" || move === "structure" ? 0.24
+        : move === "roll" || move === "leap" ? 0.16
+        : move === "cross" ? 0.12 : 0;
+      bendTarget = 0.34 + (view.tension / 100) * 0.92 + moveBend
+        + (view.surge ? Math.sin(t * (move === "burst" ? 27 : 21)) * 0.1 : 0);
+      bendDirTarget.set(
+        move === "cross" || move === "structure" ? view.fightDir * 0.55 : 0.03,
+        move === "dive" ? -0.92 : -0.72,
+        -0.3,
+      );
     } else if (phase === "caught") {
       bendTarget = 0.62;
       bendDirTarget.set(0, -0.5, -0.15);
@@ -6386,24 +6735,31 @@ export class World3D {
     const anim = this.fishAnim;
     const thrash = view.surge ? 1 : 0.55;
     const pos = fp.clone();
-    // Species leap character: trout/bass jump clear, catfish and
-    // mandarin hug the bottom, whitebait skitters.
-    pos.y = 0.02 + Math.abs(Math.sin(t * anim.leapFreq * (view.surge ? 1.25 : 0.8)))
-      * anim.leapHeight * (view.surge ? 1.15 : 0.7);
+    // V2.3.0 move presentation on top of the species character:
+    // dive/structure sink the fish deep (only a swirl shows), leap
+    // throws it clear, roll spins it, burst/final porpoise hard.
+    const move = view.fightMove;
+    const leapBoost = move === "leap" ? 2.1 : move === "burst" || move === "final" ? 1.45 : 1;
+    const sink = move === "dive" ? -0.34 : move === "structure" ? -0.22 : 0;
+    pos.y = 0.02 + sink + Math.abs(Math.sin(t * anim.leapFreq * (view.surge ? 1.25 : 0.8)))
+      * anim.leapHeight * (view.surge ? 1.15 : 0.7) * leapBoost;
     this.fishModel.position.copy(pos);
     const toPlayer = Math.atan2(this.pos.x - fp.x, this.pos.z - fp.z);
     this.fishModel.rotation.set(
       Math.sin(t * anim.leapFreq * 0.9) * 0.34 * thrash
         + Math.sin(t * anim.tailFreq * 0.8) * 0.12 * anim.headShake,
       toPlayer + Math.sin(t * (2.2 + anim.headShake * 2.4)) * 0.75 * thrash * (0.6 + anim.headShake * 0.5),
-      Math.sin(t * anim.leapFreq * 1.1) * anim.rollAmp * thrash,
+      Math.sin(t * anim.leapFreq * (move === "roll" ? 2.3 : 1.1))
+        * anim.rollAmp * thrash * (move === "roll" ? 1.9 : 1),
     );
     if (this.fishParts.tail.parent) {
       this.fishParts.tail.rotation.y = Math.sin(t * anim.tailFreq * (view.surge ? 1.6 : 1.15)) * 0.85;
     }
+    const splashMul = move === "leap" || move === "final" ? 1.9
+      : move === "burst" ? 1.6 : move === "dive" ? 0.35 : 1;
     if (this.rnd() < dt * (view.surge ? 7 : 2.6)) {
       this.addRipple(fp, view.surge);
-      this.burstSplash(fp, Math.round(anim.splash * (view.surge ? 1.2 : 0.55)));
+      this.burstSplash(fp, Math.round(anim.splash * (view.surge ? 1.2 : 0.55) * splashMul));
     }
   }
 }

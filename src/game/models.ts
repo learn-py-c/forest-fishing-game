@@ -74,6 +74,7 @@ import animalRedFoxUrl from "../assets/models/animal-red-fox.glb";
 import animalPaintedTurtleUrl from "../assets/models/animal-painted-turtle.glb";
 import heroPineUrl from "../assets/models/hero-pine.glb";
 import heroOakUrl from "../assets/models/hero-oak.glb";
+import animalCatUrl from "../assets/models/animal-cat.glb";
 
 export const MODEL_URLS: Record<string, string> = {
   tree1: tree1Url, tree2: tree2Url, tree3: tree3Url, tree4: tree4Url,
@@ -105,6 +106,7 @@ export const MODEL_URLS: Record<string, string> = {
   "animal-painted-turtle": animalPaintedTurtleUrl,
   "hero-pine": heroPineUrl,
   "hero-oak": heroOakUrl,
+  "animal-cat": animalCatUrl,
 };
 
 /** Game fish species -> downloaded model + tint/scale shaping. */
@@ -209,6 +211,13 @@ export const MODEL_CREDITS: ModelCredits[] = [
     url: "https://mint.gg/free-3d-models/pine-tree",
     license: "CC0 1.0",
     usedFor: "小径、湖岸与空地边缘的近景地标树（减面至约 6.2k–7.9k 面后实例化，橡树页 https://mint.gg/free-3d-models/oak-tree ）",
+  },
+  {
+    name: "陪钓小猫 Tabby House Cat（V2.3.0）",
+    source: "Mint CC0 模型库",
+    url: "https://mint.gg/free-3d-models/tabby-house-cat",
+    license: "CC0 1.0",
+    usedFor: "营地篝火边的坐姿橘猫（19,540 面减面至 6,499 面、纹理 1024/512px 后打包），偶尔扑蝴蝶",
   },
   {
     name: "地面 PBR 纹理 Grass004（V2.2.0）",
