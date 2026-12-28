@@ -3,7 +3,7 @@
 // with layered noise/strokes so the scene reads semi-realistic offline.
 
 import * as THREE from "three";
-import { detectSoftwareGL } from "./models";
+import { platformBudget } from "./models";
 
 function makeCanvas(w: number, h: number) {
   const c = document.createElement("canvas");
@@ -15,8 +15,9 @@ function makeCanvas(w: number, h: number) {
 function toTexture(c: HTMLCanvasElement, repeat = true): THREE.CanvasTexture {
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
-  // Anisotropic sampling is CPU-expensive on software rasterizers.
-  tex.anisotropy = detectSoftwareGL() ? 1 : 4;
+  // Platform anisotropy (V2.4.0): desktop 16x keeps bark/ground
+  // crisp at grazing angles, mobile 4x, software GL 1x (CPU cost).
+  tex.anisotropy = platformBudget().anisotropy;
   if (repeat) {
     tex.wrapS = THREE.RepeatWrapping;
     tex.wrapT = THREE.RepeatWrapping;
@@ -245,7 +246,7 @@ export function grassTexture(seed: number) {
     }
   }
   const tex = toTexture(c, false);
-  tex.anisotropy = 8;
+  tex.anisotropy = platformBudget().anisotropy;
   return tex;
 }
 
@@ -752,7 +753,7 @@ export function skinTexture(seed: number) {
     ctx.stroke();
   }
   const tex = toTexture(c);
-  tex.anisotropy = 8;
+  tex.anisotropy = platformBudget().anisotropy;
   return tex;
 }
 
@@ -805,6 +806,6 @@ export function reflectionTexture(seed: number) {
   }
   ctx.globalCompositeOperation = "source-over";
   const tex = toTexture(c, false);
-  tex.anisotropy = 4;
+  tex.anisotropy = Math.min(4, platformBudget().anisotropy);
   return tex;
 }

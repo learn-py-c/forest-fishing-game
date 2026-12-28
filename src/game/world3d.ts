@@ -19,7 +19,7 @@ import groundGrassColorUrl from "../assets/textures/ground-grass-color.jpg";
 import groundGrassNormalUrl from "../assets/textures/ground-grass-normal.jpg";
 import { WATER_STRUCTURES, habitatAt, type HabitatInfo } from "./habitat";
 import { Animals } from "./animals";
-import { DEFAULT_FISH_ANIM, FISH_ANIM, FISH_MODEL_MAP, detectSoftwareGL, isMobileDevice, modelBounds, modelParts, placeModel, type FishAnimProfile, type ModelLibrary } from "./models";
+import { DEFAULT_FISH_ANIM, FISH_ANIM, FISH_MODEL_MAP, applyFishShader, detectSoftwareGL, isMobileDevice, modelBounds, modelParts, placeModel, platformBudget, type FishAnimProfile, type ModelLibrary, type PlatformBudget } from "./models";
 import type { MoveId } from "./fishing";
 import type { RodSkin, Season, TimeOfDay, Weather } from "./data";
 
@@ -638,6 +638,8 @@ interface LodGroup {
   radius: number;
   switchDist: TierDist;
   high: boolean;
+  /** Last measured nearest-edge distance (ring stats / evidence). */
+  edge?: number;
 }
 
 function geometryTris(geo: THREE.BufferGeometry): number {
@@ -789,6 +791,8 @@ export class World3D {
   private qualityMode: QualityMode = "auto";
   private softwareGL = false;
   private mobile = false;
+  /** Platform budget (V2.4.0): desktop/Electron vs mobile vs software. */
+  private budget: PlatformBudget = platformBudget();
   private tier: 0 | 1 | 2 = 1; // 0 low, 1 medium, 2 high (start medium, auto-upgrade)
   private frameEma = 16;
   private lastFrameAt = 0;
@@ -830,6 +834,7 @@ export class World3D {
     // (both were allocated first and disabled later).
     this.softwareGL = detectSoftwareGL();
     this.mobile = isMobileDevice();
+    this.budget = platformBudget();
     this.renderer = new THREE.WebGLRenderer({
       canvas,
       antialias: !this.softwareGL,
@@ -1161,7 +1166,7 @@ export class World3D {
     this.eyeY = this.pos.y + 1.66;
     this.applySeasonTargets();
     this.resize();
-    this.applyTier(this.softwareGL ? 0 : 1, true);
+    this.applyTier(this.budget.initialTier, true);
     this.updateChunkVisibility();
     // Texture memory estimate (V2.2.4 budget evidence): unique
     // textures x RGBA bytes x 1.33 for the mipmap chain.
@@ -1493,7 +1498,7 @@ export class World3D {
       tex.wrapS = THREE.RepeatWrapping;
       tex.wrapT = THREE.RepeatWrapping;
       tex.repeat.set(96, 96);
-      tex.anisotropy = this.softwareGL ? 1 : 8;
+      tex.anisotropy = this.budget.anisotropy;
       mat.map = tex;
       mat.needsUpdate = true;
     });
@@ -1501,7 +1506,7 @@ export class World3D {
       tex.wrapS = THREE.RepeatWrapping;
       tex.wrapT = THREE.RepeatWrapping;
       tex.repeat.set(96, 96);
-      tex.anisotropy = this.softwareGL ? 1 : 8;
+      tex.anisotropy = this.budget.anisotropy;
       mat.normalMap = tex;
       mat.normalScale.setScalar(0.5);
       mat.needsUpdate = true;
@@ -2574,22 +2579,38 @@ export class World3D {
     return this.lowTreeMats;
   }
 
-  /** Distance-cull chunks and swap tree LOD by player position. */
+  /**
+   * Distance-cull chunks and swap tree LOD by player position.
+   * Rings (V2.4.0): near (0-25m) hero models + blade grass + detail
+   * shadows, mid (25-60m) simplified models + grass cards, far
+   * (60m+) leaf-card impostors blended into fog — shape and colour
+   * only. The LOD swap uses an overlap band: inside switch±band
+   * both the model and its impostor render, so crossing the ring
+   * boundary cross-fades through the fog/alpha cards instead of
+   * popping; hysteresis keeps boundary chunks from flickering.
+   * Chunk refresh runs ~5Hz or after 3m of movement, so upgrades
+   * stream in a few chunks at a time rather than all at once.
+   */
   private updateChunkVisibility() {
     this.lastChunkX = this.pos.x;
     this.lastChunkZ = this.pos.z;
+    const band = this.budget.kind === "desktop" ? 5 : 3.5;
     for (const group of this.lodGroups) {
       const edge = Math.hypot(this.pos.x - group.cx, this.pos.z - group.cz) - group.radius;
       const sw = group.switchDist[this.tier];
-      // Hysteresis so a chunk on the boundary does not flicker.
-      if (group.high && edge > sw + 6) group.high = false;
-      else if (!group.high && edge < sw) group.high = true;
+      if (group.high && edge > sw + band + 3) group.high = false;
+      else if (!group.high && edge < sw - band) group.high = true;
+      group.edge = edge;
     }
     for (const d of this.densityMeshes) {
       const edge = Math.hypot(this.pos.x - d.cx, this.pos.z - d.cz) - d.radius;
       let visible = edge < d.cull[this.tier];
       if (visible && d.lodGroup !== undefined) {
-        visible = (d.lodLevel === 0) === (this.lodGroups[d.lodGroup]?.high ?? true);
+        const group = this.lodGroups[d.lodGroup];
+        const sw = group ? group.switchDist[this.tier] : 60;
+        // Overlap band: model fades out only past switch+band,
+        // impostor fades in from switch-band; both draw inside it.
+        visible = d.lodLevel === 0 ? edge < sw + band : edge > sw - band;
       }
       d.mesh.visible = visible;
     }
@@ -2597,7 +2618,7 @@ export class World3D {
 
   /** Apply tier density fraction x governor density x season factor. */
   private applyDensity() {
-    const frac = this.tier === 2 ? 1 : this.tier === 1 ? 0.68 : this.softwareGL ? 0.22 : 0.38;
+    const frac = this.budget.densityFrac[this.tier];
     for (const d of this.densityMeshes) {
       if (d.fixed) { d.mesh.count = d.full; continue; }
       const seasonK = d.seasonKind ? (this.seasonFactors[d.seasonKind] ?? 1) : 1;
@@ -2773,7 +2794,7 @@ export class World3D {
           lodGroup = this.lodGroups.length;
           this.lodGroups.push({
             cx: chunk.cx, cz: chunk.cz, radius: chunk.radius,
-            switchDist: this.mobile ? [34, 44, 54] : [44, 56, 70],
+            switchDist: [...this.budget.lodSwitch] as TierDist,
             high: true,
           });
         }
@@ -2848,7 +2869,7 @@ export class World3D {
           Math.max(0, lakeNorm(x, z) - 1) * 55, Math.max(0, pondNorm(x, z) - 1) * 40);
       const hasHero = Boolean(models?.get("hero-pine") && models?.get("hero-oak"));
       for (const spot of spots) {
-        if (hasHero && !spot.far && heroPine.length + heroOak.length < 76) {
+        if (hasHero && !spot.far && heroPine.length + heroOak.length < Math.round(76 * this.budget.detailScale)) {
           const nearPath = distToPaths(spot.x, spot.z) < 16;
           const nearSpawn = Math.hypot(spot.x, spot.z - 24) < 42;
           const nearShore = lakeNorm(spot.x, spot.z) < 1.45;
@@ -2919,7 +2940,7 @@ export class World3D {
       for (const [key, list] of perVariant) {
         list.sort((a, b) => anchorScore(a.pos.x, a.pos.z) - anchorScore(b.pos.x, b.pos.z));
         instanceModel(key, list, {
-          sway: 0.055, swayHeight: 7, density: true, cell: 52,
+          sway: 0.055, swayHeight: 7, density: true, cell: this.budget.treeCell,
           cull: [120, 150, 185],
           lod: key.startsWith("pine") ? "pine" : key.startsWith("tree") ? "broad" : undefined,
           seasonKind: key.startsWith("pine") ? "pine" : key.startsWith("tree") ? "tree" : "bush",
@@ -2933,12 +2954,12 @@ export class World3D {
       heroPine.sort((a, b) => anchorScore(a.pos.x, a.pos.z) - anchorScore(b.pos.x, b.pos.z));
       heroOak.sort((a, b) => anchorScore(a.pos.x, a.pos.z) - anchorScore(b.pos.x, b.pos.z));
       instanceModel("hero-pine", heroPine, {
-        sway: 0.006, swayHeight: 0.95, density: true, cell: 52,
+        sway: 0.006, swayHeight: 0.95, density: true, cell: this.budget.treeCell + 6,
         cull: [85, 115, 145],
         seasonKind: "pine", forceFoliage: true, densityScale: 1.7,
       });
       instanceModel("hero-oak", heroOak, {
-        sway: 0.007, swayHeight: 0.72, density: true, cell: 52,
+        sway: 0.007, swayHeight: 0.72, density: true, cell: this.budget.treeCell + 6,
         cull: [85, 115, 145],
         seasonKind: "tree", forceFoliage: true, densityScale: 1.7,
       });
@@ -2947,7 +2968,7 @@ export class World3D {
         list.sort((a, b) => anchorScore(a.pos.x, a.pos.z) - anchorScore(b.pos.x, b.pos.z));
         instanceModel(key, list, {
           sway: 0.04, swayHeight: 7, density: true, shadows: false, densityScale: 0.45,
-          cell: 52, cull: [120, 150, 185],
+          cell: this.budget.treeCell + 10, cull: [120, 150, 185],
           lod: key.startsWith("pine") ? "pine" : key.startsWith("tree") ? "broad" : undefined,
           seasonKind: key.startsWith("pine") ? "pine" : key.startsWith("tree") ? "tree" : "bush",
         });
@@ -2961,7 +2982,7 @@ export class World3D {
       const branchParts: THREE.BufferGeometry[] = [];
       const rootList: Transform[] = [];
       crownAnchors.forEach((anchor, ai) => {
-        const clusters = anchor.pine ? 4 : 6;
+        const clusters = Math.round((anchor.pine ? 4 : 6) * this.budget.detailScale);
         for (let i = 0; i < clusters; i++) {
           const a = rnd() * Math.PI * 2;
           const rr = anchor.r * (0.45 + rnd() * 0.62);
@@ -3007,7 +3028,7 @@ export class World3D {
         }), 0.075, 6.5, this.windUniforms);
         this.registerSeasonalMat(mat, kind, true);
         this.addChunked(triPlanes(1.5, 1.3, -0.62), mat, list, {
-          cell: 52, cull: [50, 72, 95], seasonKind: kind,
+          cell: 40, cull: this.budget.kind === "desktop" ? [56, 80, 108] : [50, 72, 95], seasonKind: kind,
           customDepthMaterial: new THREE.MeshDepthMaterial({
             depthPacking: THREE.RGBADepthPacking, map: tex, alphaTest: 0.46,
           }),
@@ -3154,7 +3175,7 @@ export class World3D {
           Math.max(0, lakeNorm(x, z) - 1) * 48, Math.max(0, pondNorm(x, z) - 1) * 36);
       const nearList: Transform[] = [];
       let guard = 0;
-      while (nearList.length < 2600 && guard++ < 36000) {
+      while (nearList.length < Math.round(2600 * this.budget.detailScale) && guard++ < 52000) {
         let x: number, z: number;
         const mode = rnd();
         if (mode < 0.44) {
@@ -3205,7 +3226,7 @@ export class World3D {
       // Blade geometry only inside the near radius; beyond it the
       // ground texture + grass cards carry the read (V2.2.4).
       this.addChunked(bladeClusterGeometry(20261227), bladeMat, nearList, {
-        cell: 26, cull: [23, 31, 40], seasonKind: "ground",
+        cell: 26, cull: this.budget.kind === "desktop" ? [27, 37, 50] : [23, 31, 40], seasonKind: "ground",
       });
       this.visualCounts.bladeGrass = nearList.length;
 
@@ -3213,7 +3234,7 @@ export class World3D {
         map: grassTexture(707), alphaTest: 0.42, side: THREE.DoubleSide, roughness: 1,
         envMapIntensity: 0.04,
       }), 0.055, 0.52, this.windUniforms);
-      const list = groundScatter(6400, (x, z, h) =>
+      const list = groundScatter(Math.round(6400 * this.budget.detailScale), (x, z, h) =>
         h > 0.12 && lakeNorm(x, z) > 1.0 && distToPaths(x, z) > 2.6 && distToStream(x, z).dist > 1.7);
       list.forEach((t) => {
         t.scale *= 0.55 + rnd() * 0.4;
@@ -3222,7 +3243,7 @@ export class World3D {
       list.sort((a, b) => importance(a.pos.x, a.pos.z) - importance(b.pos.x, b.pos.z));
       this.registerSeasonalMat(mat, "ground", true);
       this.addChunked(triPlanes(0.4, 0.54), mat, list, {
-        cell: 34, cull: [34, 46, 60], seasonKind: "ground",
+        cell: 34, cull: this.budget.kind === "desktop" ? [40, 56, 76] : [34, 46, 60], seasonKind: "ground",
       });
       this.visualCounts.grassCards = list.length;
 
@@ -3261,7 +3282,7 @@ export class World3D {
         out.sort((a, b) => importance(a.pos.x, a.pos.z) - importance(b.pos.x, b.pos.z));
         return out;
       };
-      const pebbleList = detailScatter(1500);
+      const pebbleList = detailScatter(Math.round(1500 * this.budget.detailScale));
       pebbleList.forEach((t) => {
         const s = 0.04 + Math.pow(rnd(), 1.6) * 0.13;
         t.scale = s;
@@ -3276,7 +3297,7 @@ export class World3D {
         pebbleList, { cell: 30, cull: [20, 28, 38] },
       );
 
-      const twigList = detailScatter(650);
+      const twigList = detailScatter(Math.round(650 * this.budget.detailScale));
       twigList.forEach((t) => {
         t.scale = 0.016 + rnd() * 0.014;
         t.scaleY = 0.45 + rnd() * 0.85;
@@ -3291,7 +3312,7 @@ export class World3D {
         twigList, { cell: 30, cull: [20, 28, 38] },
       );
 
-      const mossList = detailScatter(650);
+      const mossList = detailScatter(Math.round(650 * this.budget.detailScale));
       mossList.forEach((t) => {
         const s = 0.13 + rnd() * 0.3;
         t.scale = s;
@@ -5298,6 +5319,11 @@ export class World3D {
               ? FISH_MODEL_MAP[this.view.catchSpecies.id]?.model ?? null : null,
             anim: { ...this.fishAnim },
             fishVisible: this.fishModel.visible,
+            // What is actually in the scene graph right now, not
+            // just what the mapping table says (V2.4.0 check).
+            renderedModel: this.renderedFishModel,
+            renderedTint: this.renderedFishTint,
+            fishChildren: this.fishModel.children.length,
           }
         : null,
       visual: {
@@ -5331,6 +5357,23 @@ export class World3D {
         chunkVisibleTris: this.densityMeshes.reduce(
           (sum, d) => sum + (d.mesh.visible ? d.mesh.count * d.tris : 0), 0),
         textureMB: Math.round(this.textureBytesEstimate / 104857.6) / 10,
+        // V2.4.0 platform budget + distance-ring evidence: which
+        // budget is active, its caps, and how many tree chunks are
+        // currently in the near/mid/far rings around the player.
+        platform: this.budget.kind,
+        platformLabel: this.budget.label,
+        targetFps: this.budget.targetFps,
+        anisotropy: this.budget.anisotropy,
+        pixelRatioCap: this.budget.pixelRatioCaps[this.tier],
+        textureCapPx: this.budget.textureCaps.closeMap,
+        lodSwitchM: this.budget.lodSwitch[this.tier],
+        rings: { ...this.budget.rings },
+        ringChunks: {
+          near: this.lodGroups.filter((g) => (g.edge ?? 999) < this.budget.rings.near).length,
+          mid: this.lodGroups.filter((g) => (g.edge ?? 999) >= this.budget.rings.near
+            && (g.edge ?? 999) < this.budget.rings.mid).length,
+          far: this.lodGroups.filter((g) => (g.edge ?? 999) >= this.budget.rings.mid).length,
+        },
         geometries: this.renderer.info.memory.geometries,
         textures: this.renderer.info.memory.textures,
         programs: this.renderer.info.programs?.length ?? 0,
@@ -5345,6 +5388,20 @@ export class World3D {
         tension: this.view.tension,
       },
     };
+  }
+
+  /**
+   * Photo mode (V2.4.0): render one clean frame and return it as a
+   * PNG data URL. The UI hides itself before calling, so the shot
+   * is pure scene (rod and line included — they are part of it).
+   */
+  capturePhoto(): string | null {
+    try {
+      this.renderer.render(this.scene, this.camera);
+      return this.canvas.toDataURL("image/png");
+    } catch {
+      return null;
+    }
   }
 
   addRipple(pos: THREE.Vector3, big = false) {
@@ -5618,12 +5675,20 @@ export class World3D {
     this.view.holding = true;
     this.view.catchT = mode === "caught" ? 0.85 : 0;
     this.view.phase = mode;
-    this.lastFishKey = "";
+    this.lastFishKey = `${speciesId}-${lengthCm}`;
+    // Swap now (not next frame) so a probe screenshot taken right
+    // after this call shows this species, and report what was
+    // actually put into the scene.
+    this.setFishModel(this.view.catchSpecies);
+    this.fishModel.visible = true;
     return {
       speciesId, mode, lengthCm,
       model: mapping?.model ?? null,
+      renderedModel: this.renderedFishModel,
       tint: mapping?.tint ?? null,
       girth: mapping?.girth ?? null,
+      height: mapping?.height ?? null,
+      lengthScale: mapping?.lengthScale ?? null,
       anim: { ...(FISH_ANIM[speciesId] ?? DEFAULT_FISH_ANIM) },
     };
   }
@@ -5686,14 +5751,12 @@ export class World3D {
 
   private applyPixelRatio() {
     const dpr = window.devicePixelRatio || 1;
-    // Mobile caps (V2.2.4): high 1.5, medium 1.15, low 0.8 — an
-    // iPhone at DPR 3 renders ~1.0M px at high instead of 3.8M.
-    // dynScale (frame-rate governor) multiplies the cap down to
-    // ~0.55x before density is touched.
-    const cap = this.softwareGL ? 0.42
-      : this.mobile
-        ? (this.tier === 2 ? 1.5 : this.tier === 1 ? 1.15 : 0.8)
-        : (this.tier === 2 ? 1.6 : this.tier === 1 ? 1.25 : 0.9);
+    // Platform caps (V2.4.0): desktop high renders at up to 2x
+    // (crisp near field on a PC GPU), mobile high stays 1.5 (an
+    // iPhone at DPR 3 renders ~1.0M px instead of 3.8M), software
+    // GL 0.42. dynScale (frame-rate governor) multiplies the cap
+    // down to ~0.55x before density is touched.
+    const cap = this.budget.pixelRatioCaps[this.tier];
     this.renderer.setPixelRatio(Math.min(dpr, cap * this.dynScale));
     const parent = this.canvas.parentElement;
     if (parent) this.renderer.setSize(parent.clientWidth, parent.clientHeight, false);
@@ -5705,13 +5768,12 @@ export class World3D {
     this.tier = tier;
     this.animals?.setQualityTier(tier);
     this.applyPixelRatio();
-    // Mobile shadow budget (V2.2.4): 1024px at high, 768px medium,
-    // off low; desktop keeps 2048/1024. The shadow camera is a
+    // Platform shadow budget (V2.4.0): desktop 2048/1024/512,
+    // mobile 1024/768/off, software off. The shadow camera is a
     // small box that follows the player (updateEnvironment), so
-    // only near-field chunks ever enter the shadow pass.
-    const shadowSize = this.mobile
-      ? (tier === 2 ? 1024 : tier === 1 ? 768 : 0)
-      : (tier === 2 ? 2048 : tier === 1 ? 1024 : 0);
+    // only near-field chunks ever enter the shadow pass — detail
+    // shadows where the player looks, none wasted on the far ring.
+    const shadowSize = this.budget.shadowSizes[tier];
     const shadowsOn = shadowSize > 0;
     const shadowType = tier === 2 && !this.mobile
       ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
@@ -5727,7 +5789,7 @@ export class World3D {
       });
     }
     this.sun.castShadow = shadowsOn;
-    const extent = this.mobile ? 30 : 36;
+    const extent = this.budget.shadowExtent;
     const shadowCam = this.sun.shadow.camera;
     if (shadowCam.right !== extent) {
       shadowCam.left = -extent;
@@ -5764,14 +5826,18 @@ export class World3D {
   private updateGovernor(frameMs: number) {
     if (this.softwareGL) return;
     const dtSec = frameMs / 1000;
+    // Platform targets (V2.4.0): desktop defends 60fps, mobile
+    // defends a stable 30fps and keeps its clarity between 30-45fps
+    // instead of being stripped chasing a desktop number.
+    const b = this.budget;
     // Auto tier: react in ~1s when struggling, upgrade cautiously.
     if (this.qualityMode === "auto") {
       this.qualityTimer += dtSec;
-      if (this.qualityTimer > (this.frameEma > 30 ? 0.9 : 2.8)) {
+      if (this.qualityTimer > (this.frameEma > b.densityMs ? 0.9 : 2.8)) {
         this.qualityTimer = 0;
-        if (this.frameEma > 24 && this.tier > 0 && this.dynScale <= 0.72) {
+        if (this.frameEma > b.degradeMs + 5 && this.tier > 0 && this.dynScale <= 0.72) {
           this.applyTier((this.tier - 1) as 0 | 1);
-        } else if (this.frameEma < 12 && this.tier < 2 && this.dynScale >= 0.99) {
+        } else if (this.frameEma < b.recoverMs - 2 && this.tier < 2 && this.dynScale >= 0.99) {
           this.applyTier((this.tier + 1) as 1 | 2);
         }
       }
@@ -5780,16 +5846,16 @@ export class World3D {
     if (this.governorTimer < 0.55) return;
     this.governorTimer = 0;
     const ema = this.frameEma;
-    if (ema > 21) {
+    if (ema > b.degradeMs) {
       this.governorGoodTime = 0;
       if (this.dynScale > 0.56) {
-        this.dynScale = Math.max(0.55, this.dynScale * (ema > 34 ? 0.8 : 0.9));
+        this.dynScale = Math.max(0.55, this.dynScale * (ema > b.densityMs + 7 ? 0.8 : 0.9));
         this.applyPixelRatio();
-      } else if (ema > 30 && this.densityMul > 0.52) {
+      } else if (ema > b.densityMs && this.densityMul > 0.52) {
         this.densityMul = Math.max(0.5, this.densityMul * 0.82);
         this.applyDensity();
       }
-    } else if (ema < 13.5) {
+    } else if (ema < b.recoverMs) {
       this.governorGoodTime += 0.55;
       if (this.governorGoodTime > 2.2) {
         this.governorGoodTime = 0;
@@ -6374,6 +6440,9 @@ export class World3D {
   // ---------- Rod, line, bobber, fish animation ----------
 
   private lastFishKey = "";
+  /** Actual rendered fish model key (V2.4.0 verification evidence). */
+  private renderedFishModel: string | null = null;
+  private renderedFishTint: string | null = null;
   private fishBendUniforms: {
     uTime: { value: number }; uAmp: { value: number }; uFreq: { value: number };
   } | null = null;
@@ -6690,35 +6759,36 @@ export class World3D {
         mesh.castShadow = true;
         const mat = (mesh.material as THREE.MeshStandardMaterial).clone();
         mat.color.set(mapping.tint);
+        if (mapping.emissive) {
+          mat.emissive.set(mapping.emissive);
+          mat.emissiveIntensity = mapping.emissiveIntensity ?? 0.4;
+        }
         mat.roughness = 0.42;
         mat.metalness = 0.12;
-        mat.onBeforeCompile = (shader) => {
-          shader.uniforms.uTime = uniforms.uTime;
-          shader.uniforms.uAmp = uniforms.uAmp;
-          shader.uniforms.uFreq = uniforms.uFreq;
-          shader.vertexShader = shader.vertexShader
-            .replace("#include <common>", "#include <common>\nuniform float uTime;\nuniform float uAmp;\nuniform float uFreq;")
-            .replace(
-              "#include <begin_vertex>",
-              `#include <begin_vertex>
-              {
-                float tailFac = smoothstep(0.55, -0.95, position.z);
-                transformed.x += sin(uTime * uFreq - position.z * 2.6) * uAmp * tailFac;
-                transformed.y += sin(uTime * uFreq - position.z * 2.6 + 1.2) * uAmp * 0.22 * tailFac;
-              }`,
-            );
-        };
+        // V2.5.0: shared swim-bend + per-species body morph shader.
+        applyFishShader(mat, mapping, uniforms, Math.max(0.1, size.z / 2));
         mesh.material = mat;
       });
       this.fishBendUniforms = uniforms;
       const scale = (len * mapping.lengthScale) / Math.max(0.001, size.z);
-      inner.scale.set(scale * mapping.girth, scale * mapping.girth, scale);
-      inner.position.set(-center.x * scale * mapping.girth, -center.y * scale * mapping.girth, -center.z * scale);
+      // Independent thickness/depth shaping separates shared-model
+      // species (deep carp vs slim grass carp, bulky mandarin vs
+      // slim bass) at a glance.
+      inner.scale.set(scale * mapping.girth, scale * mapping.height, scale);
+      inner.position.set(
+        -center.x * scale * mapping.girth,
+        -center.y * scale * mapping.height,
+        -center.z * scale,
+      );
+      this.renderedFishModel = mapping.model;
+      this.renderedFishTint = mapping.tint;
       const wrapper = new THREE.Group();
       wrapper.add(inner);
       this.fishModel.add(wrapper);
       this.fishModel.scale.setScalar(1);
     } else {
+      this.renderedFishModel = "procedural-fallback";
+      this.renderedFishTint = species.body;
       // Procedural fallback fish.
       const fish = this.buildFishModel();
       this.fishParts = fish.parts;

@@ -5,7 +5,7 @@
 
 import * as THREE from "three";
 import { mulberry, wingTexture } from "./textures";
-import { modelBounds, placeModel, type ModelLibrary } from "./models";
+import { modelBounds, placeModel, platformBudget, type ModelLibrary } from "./models";
 import { FISH_SCHOOL_HOMES } from "./habitat";
 import type { Season, TimeOfDay, Weather } from "./data";
 
@@ -553,6 +553,8 @@ export class Animals {
     bend: { uTime: { value: number }; uAmp: { value: number } } | null;
   }[] = [];
   private qualityTier: 0 | 1 | 2 = 1;
+  /** Desktop sees wildlife farther (V2.4.0 platform budget). */
+  private cullScale = platformBudget().kind === "desktop" ? 1.3 : 1;
   private wakes: { mesh: THREE.Mesh; t: number; active: boolean }[] = [];
   private env: { season: Season; timeOfDay: TimeOfDay; weather: Weather } = { season: "summer", timeOfDay: "morning", weather: "sunny" };
   private ecoCooldowns = new Map<string, number>();
@@ -1165,9 +1167,9 @@ export class Animals {
       const smallKind = a.kind === "bird" || a.kind === "frog"
         || a.kind === "squirrel" || a.kind === "turtle";
       // V2.2.4: tighter cull radii per tier (animals are ~7.2k tris).
-      const cullDist = smallKind
+      const cullDist = (smallKind
         ? (this.qualityTier === 2 ? 42 : this.qualityTier === 1 ? 34 : 26)
-        : (this.qualityTier === 2 ? 66 : this.qualityTier === 1 ? 56 : 44);
+        : (this.qualityTier === 2 ? 66 : this.qualityTier === 1 ? 56 : 44)) * this.cullScale;
       if (distToPlayer > cullDist && a.state !== "hidden") {
         a.group.visible = false;
         a.visible = false;
@@ -1310,8 +1312,8 @@ export class Animals {
       const f = this.fishShadows[fi]!;
       // Quality tiers trim the school, never the behaviour; far
       // schools are culled outright (real fish models, ~6.5k tris).
-      const fishCull = this.qualityTier === 2 ? 62 : this.qualityTier === 1 ? 52 : 40;
-      f.group.visible = fi < (this.qualityTier === 2 ? 14 : this.qualityTier === 1 ? 10 : 4)
+      const fishCull = (this.qualityTier === 2 ? 62 : this.qualityTier === 1 ? 52 : 40) * this.cullScale;
+      f.group.visible = fi < (this.qualityTier === 2 ? (this.cullScale > 1 ? 18 : 14) : this.qualityTier === 1 ? 10 : 4)
         && Math.hypot(f.center.x - player.x, f.center.z - player.z) < fishCull;
       if (!f.group.visible) continue;
       const homeDef = FISH_SCHOOL_HOMES[f.school]!;
