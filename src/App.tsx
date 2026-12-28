@@ -9,7 +9,7 @@ import {
   type Phase, type QualityMode, type SpotId,
 } from "./game/world3d";
 import { WATER_STRUCTURES, type HabitatInfo } from "./game/habitat";
-import { DEFAULT_FISH_ANIM, FISH_ANIM, FISH_MODEL_MAP, MODEL_CREDITS, MODEL_URLS, loadModels, placeModel } from "./game/models";
+import { DEFAULT_FISH_ANIM, FISH_ANIM, FISH_MODEL_MAP, MODEL_CREDITS, MODEL_URLS, applyFishShader, loadModels, placeModel } from "./game/models";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { gameAudio } from "./game/audio";
@@ -20,7 +20,7 @@ import {
   type Difficulty, type MoveId, type WindState,
 } from "./game/fishing";
 import {
-  ACHIEVEMENTS, BAITS, ECO_ENTRIES, FISH, RARITY_BASE_WEIGHT, ROD_SKINS,
+  ACHIEVEMENTS, BAITS, ECO_ENTRIES, FISH, RARITY_BASE_WEIGHT, RECIPES, ROD_SKINS, baitWeightFor,
   dayKey, pickTasks, weekKey,
   type BaitId, type CatchEvent, type FishSpecies, type Season, type TimeOfDay, type Weather,
 } from "./game/data";
@@ -33,6 +33,24 @@ interface TaskState {
   claimed: string[];
   weekSpecies: string[];
 }
+
+/** One saved rod/line/bait scheme (V2.5.0 main-page gear dock). */
+interface GearPreset {
+  id: string;
+  name: string;
+  rodTypeId: string;
+  lineId: string;
+  baitId: BaitId;
+  custom?: boolean;
+}
+
+const DEFAULT_GEAR_PRESETS: GearPreset[] = [
+  { id: "preset-taidiao", name: "台钓鲫鲤", rodTypeId: "allround", lineId: "fine", baitId: "worm" },
+  { id: "preset-xiliu", name: "溪流小鱼", rodTypeId: "stream", lineId: "fine", baitId: "bread" },
+  { id: "preset-luya", name: "路亚掠食", rodTypeId: "ml", lineId: "cb12", baitId: "lure" },
+  { id: "preset-shenshui", name: "深水大物", rodTypeId: "surf", lineId: "heavy", baitId: "corn" },
+  { id: "preset-yediao", name: "夜钓底栖", rodTypeId: "allround", lineId: "std", baitId: "worm" },
+];
 
 interface SaveData {
   points: number;
@@ -64,6 +82,12 @@ interface SaveData {
   unlockedRodTypes: string[];
   unlockedLines: string[];
   restedCasts: number;
+  // V2.4.0 campfire recipe book + photo mode (optional in old saves)
+  cooked: Record<string, number>;
+  photos: number;
+  // V2.5.0 gear schemes on the main page (optional in old saves)
+  gearPresets: GearPreset[];
+  activePresetId: string | null;
   pos?: { x: number; z: number; yaw: number } | null;
   tasks: TaskState;
 }
@@ -78,6 +102,8 @@ function defaultSave(): SaveData {
     autoSeason: true, autoTime: true, timeSpeed: 1, eco: {}, quality: "auto", pos: null,
     difficulty: "standard", rodTypeId: "allround", lineId: "std",
     unlockedRodTypes: ["allround"], unlockedLines: ["fine", "std"], restedCasts: 0,
+    cooked: {}, photos: 0,
+    gearPresets: DEFAULT_GEAR_PRESETS, activePresetId: "preset-taidiao",
     tasks: { day: dayKey(), week: weekKey(), progress: {}, claimed: [], weekSpecies: [] },
   };
 }
@@ -116,6 +142,10 @@ function parseSave(raw: string | null): SaveData {
       unlockedRodTypes: parsed.unlockedRodTypes?.length ? parsed.unlockedRodTypes : ["allround"],
       unlockedLines: parsed.unlockedLines?.length ? parsed.unlockedLines : ["fine", "std"],
       restedCasts: parsed.restedCasts ?? 0,
+      cooked: parsed.cooked ?? {},
+      photos: parsed.photos ?? 0,
+      gearPresets: parsed.gearPresets?.length ? parsed.gearPresets : DEFAULT_GEAR_PRESETS,
+      activePresetId: parsed.activePresetId ?? null,
       tasks: { ...base.tasks, ...(parsed.tasks ?? {}) },
     };
     if (merged.tasks.day !== dayKey()) {
@@ -235,17 +265,17 @@ const rand = (a: number, b: number) => a + Math.random() * (b - a);
 const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
 
 const SPOT_WEIGHTS: Record<SpotId, Record<string, number>> = {
-  stream: { hongzun: 2.4, jiyu: 1.6, nianyu: 1.5, baitiao: 1.3, luyu: 0.7, heiyu: 0.6 },
-  wetland: { heiyu: 2.2, jiyu: 1.9, caoyu: 1.6, liyu: 1.4, nianyu: 1.2, hongzun: 0.35 },
+  stream: { hongzun: 2.4, makou: 2.6, xige: 2.6, jiyu: 1.6, nianyu: 1.5, baitiao: 1.3, luyu: 0.7, heiyu: 0.6, qingyu: 0.4, jiaoyu: 0.3 },
+  wetland: { heiyu: 2.2, jiyu: 1.9, niqiu: 2.0, caoyu: 1.6, liyu: 1.4, nianyu: 1.2, jiaoyu: 1.4, hongzun: 0.35 },
   reed: { heiyu: 2.3, caoyu: 1.9, jiyu: 1.6, luyu: 1.4, guiyu: 1.2, hongzun: 0.4, jinse: 0.5 },
   lotus: { caoyu: 2.3, jinyu: 2.0, jiyu: 1.6, heiyu: 1.5, liyu: 1.3, hongzun: 0.35 },
-  reef: { luyu: 2.2, guiyu: 2.3, heiyu: 1.2, hongzun: 1.1, baitiao: 0.7, caoyu: 0.6 },
-  dock: { luyu: 1.7, bianyu: 1.8, hongzun: 1.8, jinse: 2.2, liyu: 1.5, guiyu: 1.4, baitiao: 0.6, jiyu: 0.7 },
+  reef: { luyu: 2.2, guiyu: 2.3, huangsang: 2.0, manyu: 1.8, heiyu: 1.2, hongzun: 1.1, baitiao: 0.7, caoyu: 0.6 },
+  dock: { luyu: 1.7, bianyu: 1.8, hongzun: 1.8, jinse: 2.2, qingyu: 2.0, qiaozui: 1.8, liyu: 1.5, guiyu: 1.4, baitiao: 0.6, jiyu: 0.7 },
   ice: { hongzun: 2.2, jiyu: 1.9, luyu: 1.1, jinse: 1.2, baitiao: 0.5, heiyu: 0.4 },
-  logbay: { luyu: 2.2, guiyu: 2.0, nianyu: 1.9, heiyu: 1.4, liyu: 1.3, baitiao: 0.6 },
-  plunge: { hongzun: 2.6, nianyu: 1.8, jiyu: 1.2, baitiao: 1.1, caoyu: 0.5, heiyu: 0.5 },
-  outflow: { baitiao: 1.9, luyu: 1.7, jiyu: 1.5, hongzun: 1.4, guiyu: 1.2, jinse: 0.7 },
-  pond: { nianyu: 2.0, heiyu: 1.9, jinyu: 1.8, caoyu: 1.6, jiyu: 1.5, hongzun: 0.3 },
+  logbay: { luyu: 2.2, guiyu: 2.0, manyu: 1.9, huangsang: 1.7, nianyu: 1.9, heiyu: 1.4, liyu: 1.3, baitiao: 0.6 },
+  plunge: { hongzun: 2.6, makou: 1.8, xige: 1.8, manyu: 1.6, nianyu: 1.8, jiyu: 1.2, baitiao: 1.1, caoyu: 0.5, heiyu: 0.5 },
+  outflow: { baitiao: 1.9, qiaozui: 2.0, makou: 1.7, luyu: 1.7, jiyu: 1.5, hongzun: 1.4, guiyu: 1.2, jinse: 0.7 },
+  pond: { nianyu: 2.0, heiyu: 1.9, jinyu: 1.8, jiaoyu: 1.9, niqiu: 1.8, caoyu: 1.6, jiyu: 1.5, hongzun: 0.3 },
 };
 
 function rollSpecies(
@@ -254,7 +284,7 @@ function rollSpecies(
   gear?: { lineId: string; difficulty: Difficulty },
 ): FishSpecies {
   const weighted = FISH.map((f) => {
-    let w = (RARITY_BASE_WEIGHT[f.rarity] ?? 10) * f.baitWeights[bait] * f.timeWeights[time]
+    let w = (RARITY_BASE_WEIGHT[f.rarity] ?? 10) * baitWeightFor(f, bait) * f.timeWeights[time]
       * f.seasonWeights[season];
     w *= Math.exp(-Math.pow(dist - f.depthPref, 2) / 0.09);
     if (weather === "rain") w *= f.id === "nianyu" || f.id === "hongzun" ? 1.9 : 1.18;
@@ -618,22 +648,27 @@ export function App() {
   const [confirmReset, setConfirmReset] = useState(false);
   const [caught, setCaught] = useState<CaughtFish | null>(null);
   const [observe, setObserve] = useState<{ id: number; text: string } | null>(null);
-  const [hint, setHint] = useState("沿小径往湖边走，走到钓点按住「抛竿」蓄力");
+  const [hint, setHint] = useState("沿小径往湖边走，走到水边长按左键蓄力抛竿");
   const [locked, setLocked] = useState(false);
   const [lookMode, setLookMode] = useState<"drag" | "lock">("drag");
   const [lockSupported, setLockSupported] = useState(false);
   const [mapOpen, setMapOpen] = useState(false);
+  const [photoMode, setPhotoMode] = useState(false);
+  const [photoUrl, setPhotoUrl] = useState<string | null>(null);
   const [mapReject, setMapReject] = useState<{ x: number; z: number } | null>(null);
   const [teleportFade, setTeleportFade] = useState(false);
   const [loadProgress, setLoadProgress] = useState<{ done: number; total: number } | null>(null);
   const [worldReady, setWorldReady] = useState(false);
-  const [joyKnob, setJoyKnob] = useState({ x: 0, y: 0 });
+  const [gearTab, setGearTab] = useState<"preset" | "rod" | "line" | "bait">("preset");
+  const [dockOpen, setDockOpen] = useState(true);
   const [ui, setUi] = useState({
     phase: "idle" as Phase, charge: 0, tension: 0, progress: 0,
     surge: false, spotName: "森林小径", canFish: false,
     heading: 0, tier: 2, fps: 60, pixelRatio: 1, dynScale: 1,
     triangles: 0, drawCalls: 0, textureMB: 0, shadowMapSize: 0,
     visibleChunks: 0, chunkMeshes: 0, frameMs: 0,
+    platformLabel: "", targetFps: 60, anisotropy: 1, lodSwitchM: 60,
+    ringNear: 0, ringMid: 0, ringFar: 0,
     windRelDeg: 0, windSpeed: 0, stamina: 100, campDist: 999,
   });
 
@@ -818,7 +853,7 @@ export function App() {
       setPhase("idle");
       world.view.charge = 0;
       world.showRejectAt(new THREE.Vector3(target.x, 0.8, target.z));
-      setHint("面对湖水或溪流，按住「抛竿」蓄力");
+      setHint("面对湖水或溪流，长按左键蓄力抛竿");
       return;
     }
     g.dist = distNorm;
@@ -885,6 +920,9 @@ export function App() {
     // scales the whole thing (casual forgiving, hardcore tight).
     g.biteWindow = (g.species.rarity >= 4 ? 1.35 : 1.7)
       * diff.biteWindow
+      // Rod sensitivity (V2.4.0): a lively tip telegraphs the bite
+      // earlier, widening the hook window; a numb H rod narrows it.
+      * clamp(0.82 + rodType(s?.rodTypeId).sensitivity * 0.18, 0.9, 1.12)
       * clamp(0.82 + lineType(s?.lineId).stealth * 0.18, 0.9, 1.12);
     world.view.bobberDip = 0;
     world.view.nibbleStrength = 0;
@@ -914,7 +952,7 @@ export function App() {
     setPhase("idle");
     setHint(kind === "snag"
       ? "贴着水草/沉木/礁石的边缘抛，咬口好又不容易挂底"
-      : "走到水边钓点，按住「抛竿」蓄力；也能四处走走看看动物");
+      : "走到水边长按左键蓄力抛竿；也能四处走走看看动物");
   }, [setPhase]);
 
   const hookFish = useCallback((reaction: number) => {
@@ -1037,7 +1075,7 @@ export function App() {
         release10: next.totalReleased >= 10,
         perfect10: next.perfectHooks >= 10,
         collector: Object.keys(collection).length >= FISH.length,
-        fine_line_big: s.lineId === "fine" && weightKg >= 2,
+        fine_line_big: lineType(s.lineId).strength <= 0.82 && weightKg >= 2,
         hardcore_big: s.difficulty === "hardcore" && species.rarity >= 3,
       };
       const unlocked = [...prev.achievements];
@@ -1064,10 +1102,10 @@ export function App() {
     }
     game.current.fightPos = null;
     setPhase("idle");
-    setHint("走到水边钓点，按住「抛竿」蓄力；也能四处走走看看动物");
+    setHint("走到水边长按左键蓄力抛竿；也能四处走走看看动物");
   }, [caught, updateSave, toast, setPhase]);
 
-  // ---------- Campfire rest (V2.3.0) ----------
+  // ---------- Campfire rest + recipe book (V2.3.0 / V2.4.0) ----------
   const restAtCampfire = useCallback(() => {
     const world = worldRef.current;
     if (!world || game.current.phase !== "idle") return;
@@ -1075,17 +1113,69 @@ export function App() {
     world.view.grilling = true;
     game.current.grillUntil = performance.now() + 7000;
     const first = !saveRef.current?.achievements.includes("campfire");
+    // Cook one species from the collection: uncooked ones first,
+    // then the most-caught. Records into the recipe book.
+    const current = saveRef.current;
+    const caughtIds = current
+      ? FISH.filter((f) => (current.collection[f.id]?.count ?? 0) > 0)
+      : [];
+    const uncooked = caughtIds.filter((f) => !(current?.cooked[f.id] ?? 0));
+    const cookFish = (uncooked.length ? uncooked : caughtIds)
+      .sort((a, b) => (current?.collection[b.id]?.count ?? 0)
+        - (current?.collection[a.id]?.count ?? 0))[0];
+    let chefUnlocked = false;
     updateSave((prev) => {
       const next: SaveData = { ...prev, restedCasts: 3 };
-      if (!prev.achievements.includes("campfire")) {
-        next.achievements = [...prev.achievements, "campfire"];
+      if (cookFish) {
+        next.cooked = { ...prev.cooked, [cookFish.id]: (prev.cooked[cookFish.id] ?? 0) + 1 };
+      }
+      const unlocked = [...prev.achievements];
+      if (!unlocked.includes("campfire")) {
+        unlocked.push("campfire");
         next.points += 60;
+      }
+      if (!unlocked.includes("chef")
+        && Object.keys(next.cooked ?? prev.cooked).length >= 4) {
+        unlocked.push("chef");
+        next.points += 200;
+        chefUnlocked = true;
+      }
+      next.achievements = unlocked;
+      return next;
+    });
+    toast(cookFish
+      ? `🔥 篝火料理「${RECIPES[cookFish.id]?.dish ?? cookFish.name}」出锅：接下来 3 次抛竿咬口更快、溜鱼更稳`
+      : "🔥 在篝火边休息：接下来 3 次抛竿咬口更快、溜鱼更稳，橘猫在旁边陪着", "reward");
+    if (first) window.setTimeout(() => toast("成就解锁：篝火晚餐 +60 积分", "reward"), 600);
+    if (chefUnlocked) window.setTimeout(() => toast("成就解锁：篝火大厨 +200 积分", "reward"), 900);
+    gameAudio.reward();
+  }, [updateSave, toast]);
+
+  // ---------- Photo mode (V2.4.0) ----------
+  const takePhoto = useCallback(() => {
+    const world = worldRef.current;
+    if (!world) return;
+    gameAudio.ensure();
+    const url = world.capturePhoto();
+    if (!url) {
+      toast("拍照失败，换个角度再试", "warn");
+      return;
+    }
+    setPhotoUrl(url);
+    let unlockedNow = false;
+    updateSave((prev) => {
+      const next: SaveData = { ...prev, photos: prev.photos + 1 };
+      if (!prev.achievements.includes("photographer")) {
+        next.achievements = [...prev.achievements, "photographer"];
+        next.points += 80;
+        unlockedNow = true;
       }
       return next;
     });
-    toast("🔥 在篝火边烤鱼休息：接下来 3 次抛竿咬口更快、溜鱼更稳，橘猫在旁边陪着", "reward");
-    if (first) window.setTimeout(() => toast("成就解锁：篝火晚餐 +60 积分", "reward"), 600);
     gameAudio.reward();
+    if (unlockedNow) {
+      window.setTimeout(() => toast("成就解锁：湖边摄影师 +80 积分", "reward"), 500);
+    }
   }, [updateSave, toast]);
 
   // ---------- World setup (downloaded CC0 models first) ----------
@@ -1315,7 +1405,7 @@ export function App() {
             const winterDock = def.id === "dock" && saveRef.current?.season === "winter";
             setHint(winterDock
               ? "📍 深水栈道——湖面结了薄冰，朝栈道左侧冰洞抛竿冰钓"
-              : `📍 ${def.name}——${def.desc}。面对湖水按住「抛竿」`);
+              : `📍 ${def.name}——${def.desc}。面对湖水长按左键蓄力抛竿`);
           }
         }
         if (!state.spot) g.announcedSpot = null;
@@ -1341,6 +1431,13 @@ export function App() {
           visibleChunks: state.visual.visibleChunks,
           chunkMeshes: state.visual.chunkMeshes,
           frameMs: state.visual.frameMs,
+          platformLabel: state.visual.platformLabel,
+          targetFps: state.visual.targetFps,
+          anisotropy: state.visual.anisotropy,
+          lodSwitchM: state.visual.lodSwitchM,
+          ringNear: state.visual.ringChunks.near,
+          ringMid: state.visual.ringChunks.mid,
+          ringFar: state.visual.ringChunks.far,
           windRelDeg: Math.round(((g.wind.deg - state.headingDeg) % 360 + 360) % 360),
           windSpeed: Math.round(g.wind.speed * 10) / 10,
           campDist: state.campfire.dist,
@@ -1520,7 +1617,7 @@ export function App() {
         const restedK = (sv?.restedCasts ?? 0) > 0 ? 0.92 : 1;
         if (g.holding) {
           let tensionRate = 16 * power * diff.fight * staminaK * restedK
-            / (line.strength * rod.cushion);
+            / (line.strength * rod.cushion * line.stretch);
           if (move) {
             tensionRate *= move.tensionMul * (correct ? 0.72 : 1.18);
             if (move.id === "structure" && !correct) {
@@ -1581,7 +1678,7 @@ export function App() {
 
         if (g.tension >= line.snapAt) {
           g.overTension += dt;
-          if (g.overTension > 0.55 * diff.snapGrace * rod.cushion) {
+          if (g.overTension > 0.55 * diff.snapGrace * rod.cushion * line.stretch) {
             gameAudio.snap();
             endAttempt("snap");
           }
@@ -1715,9 +1812,9 @@ export function App() {
       }));
       const spot = SPOTS3D.find((sp) => Math.hypot(sp.x - result.x, sp.z - result.z) < sp.radius);
       setHint(spot
-        ? `📍 ${spot.name}——${spot.desc}。面对水面按住「抛竿」`
+        ? `📍 ${spot.name}——${spot.desc}。面对水面长按左键蓄力抛竿`
         : result.adjusted
-          ? "已到最近的岸边，面对水面按住「抛竿」；左键点击地面移动"
+          ? "已到最近的岸边，面对水面长按左键蓄力抛竿；左键点击地面移动"
           : "已到达，左键点击地面移动，右键拖动转视角");
       game.current.announcedSpot = spot?.id ?? null;
       window.setTimeout(() => setTeleportFade(false), 240);
@@ -1747,7 +1844,7 @@ export function App() {
         worldRef.current?.clickStartle(0, 0);
       }
       if (key === "escape") { setPanel(null); setConfirmReset(false); setMapOpen(false); }
-      const baitIndex = ["1", "2", "3", "4"].indexOf(key);
+      const baitIndex = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"].indexOf(key);
       if (baitIndex >= 0) {
         const bait = BAITS[baitIndex];
         const s = saveRef.current;
@@ -2079,7 +2176,6 @@ export function App() {
       lookDragRef.current = null;
       game.current.keys.clear();
       game.current.joy = { f: 0, s: 0 };
-      setJoyKnob({ x: 0, y: 0 });
       if (game.current.phase === "charging") releaseAction();
       game.current.holding = false;
       if (worldRef.current) worldRef.current.view.holding = false;
@@ -2095,34 +2191,63 @@ export function App() {
     };
   }, [clearGesture, releaseAction]);
 
-  // ---------- Virtual joystick ----------
-  const joyRef = useRef<{ id: number } | null>(null);
-  const onJoyPointer = (e: ReactPointerEvent<HTMLDivElement>, phase: "down" | "move" | "up") => {
-    e.stopPropagation();
-    if (e.pointerType === "mouse" && e.button === 2) return;
-    gameAudio.ensure();
-    if (phase === "up") {
-      joyRef.current = null;
-      game.current.joy = { f: 0, s: 0 };
-      setJoyKnob({ x: 0, y: 0 });
-      return;
+  // ---------- Main-page gear dock (V2.5.0) ----------
+  // Rod/line/bait schemes live on the main page now: preset schemes
+  // one-click, rod/line/bait tabs for single swaps. Gear is locked
+  // once the cast starts (charging onwards) until the attempt ends.
+  const gearLocked = game.current.phase !== "idle";
+  const applyGear = useCallback((next: { rodTypeId?: string; lineId?: string; baitId?: BaitId }, presetId?: string | null) => {
+    if (game.current.phase !== "idle") {
+      toast("已抛竿，先收竿再换钓具方案", "warn");
+      return false;
     }
-    if (phase === "down") {
-      joyRef.current = { id: e.pointerId };
-      try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* best-effort */ }
+    gameAudio.ensure(); gameAudio.uiClick();
+    updateSave((prev) => ({
+      ...prev,
+      rodTypeId: next.rodTypeId ?? prev.rodTypeId,
+      lineId: next.lineId ?? prev.lineId,
+      baitId: next.baitId ?? prev.baitId,
+      activePresetId: presetId !== undefined ? presetId : null,
+    }));
+    return true;
+  }, [toast]);
+  const applyPreset = useCallback((preset: GearPreset) => {
+    const sv = saveRef.current;
+    if (!sv) return;
+    const missing: string[] = [];
+    const next: { rodTypeId?: string; lineId?: string; baitId?: BaitId } = {};
+    if (sv.unlockedRodTypes.includes(preset.rodTypeId)) next.rodTypeId = preset.rodTypeId;
+    else missing.push(rodType(preset.rodTypeId).name);
+    if (sv.unlockedLines.includes(preset.lineId)) next.lineId = preset.lineId;
+    else missing.push(lineType(preset.lineId).name);
+    if (sv.unlockedBaits.includes(preset.baitId)) next.baitId = preset.baitId;
+    else missing.push(BAITS.find((b) => b.id === preset.baitId)?.name ?? preset.baitId);
+    if (applyGear(next, preset.id)) {
+      setHint(missing.length
+        ? `方案「${preset.name}」已应用已解锁部分；未解锁：${missing.join("、")}（钓具页或下方标签里用积分解锁）`
+        : `方案「${preset.name}」：${rodType(preset.rodTypeId).name} · ${lineType(preset.lineId).name} · ${BAITS.find((b) => b.id === preset.baitId)?.name}`);
     }
-    if (!joyRef.current || joyRef.current.id !== e.pointerId) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const cx = rect.left + rect.width / 2;
-    const cy = rect.top + rect.height / 2;
-    const radius = rect.width / 2;
-    let dx = (e.clientX - cx) / radius;
-    let dy = (e.clientY - cy) / radius;
-    const len = Math.hypot(dx, dy);
-    if (len > 1) { dx /= len; dy /= len; }
-    game.current.joy = { f: -dy, s: dx };
-    setJoyKnob({ x: dx * 30, y: dy * 30 });
-  };
+  }, [applyGear]);
+  const saveCurrentPreset = useCallback(() => {
+    const sv = saveRef.current;
+    if (!sv) return;
+    if (sv.gearPresets.length >= 10) { toast("方案已满（10 套），删掉一套自定义方案再保存", "warn"); return; }
+    const n = sv.gearPresets.filter((g) => g.custom).length + 1;
+    const preset: GearPreset = {
+      id: `preset-custom-${Date.now()}`, name: `我的方案${n}`,
+      rodTypeId: sv.rodTypeId, lineId: sv.lineId, baitId: sv.baitId, custom: true,
+    };
+    updateSave((prev) => ({ ...prev, gearPresets: [...prev.gearPresets, preset], activePresetId: preset.id }));
+    toast(`已保存方案「${preset.name}」`, "reward");
+  }, [toast]);
+  const deletePreset = useCallback((preset: GearPreset) => {
+    updateSave((prev) => ({
+      ...prev,
+      gearPresets: prev.gearPresets.filter((g) => g.id !== preset.id),
+      activePresetId: prev.activePresetId === preset.id ? null : prev.activePresetId,
+    }));
+    toast(`已删除方案「${preset.name}」`, "info");
+  }, [toast]);
 
   if (!save) {
     return (
@@ -2148,13 +2273,28 @@ export function App() {
   }
 
   const phase = ui.phase;
-  // No timing text during the fishing sequence: the player reads the
-  // bobber, line sag/tremble and rod tip. The button is icon-only then.
-  const actionLabel =
-    phase === "idle" ? (ui.canFish ? "🎣 按住蓄力抛竿" : "走到水边钓点抛竿")
-    : phase === "charging" ? "松开抛竿"
-    : "🎣";
   const cardinal = CARDINALS[Math.round(ui.heading / 45) % 8] ?? "北";
+
+  // Gear dock summary: combo score + best target species for the
+  // current rod/line/bait (bait attraction x gear synergy).
+  const dockRod = rodType(save.rodTypeId);
+  const dockLine = lineType(save.lineId);
+  const dockBait = BAITS.find((b) => b.id === save.baitId);
+  const comboScore = Math.round(Math.min(100, Math.max(35,
+    (dockRod.accuracy * 18 + dockRod.sensitivity * 16 + dockRod.power * 18
+      + dockLine.stealth * 22 + dockLine.strength * 18
+      + Math.min(14, BAIT_PHYSICS[save.baitId].weightG)) * 0.92)));
+  const comboGrade = comboScore >= 88 ? "S" : comboScore >= 78 ? "A" : comboScore >= 66 ? "B" : "C";
+  const targetFish = [...FISH]
+    .map((f) => ({ f, score: baitWeightFor(f, save.baitId) * gearBiteMul(f, dockLine, save.baitId, difficultyParams(save.difficulty)) }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 3)
+    .map((x) => x.f.name)
+    .join(" · ");
+  const dockChip = (selected: boolean, lockedItem: boolean) =>
+    `pointer-events-auto flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1.5 text-[13px] backdrop-blur-sm transition-colors sm:px-3 sm:text-sm ${
+      selected ? "bg-[#f4f1e6] font-semibold text-[#1d3b2a]" : "bg-white/10 text-white/92 hover:bg-white/20"
+    } ${lockedItem ? "opacity-65" : ""} ${gearLocked ? "cursor-not-allowed" : ""}`;
 
   return (
     <div
@@ -2176,7 +2316,7 @@ export function App() {
       </div>
 
       {/* Crosshair */}
-      <div className="pointer-events-none absolute left-1/2 top-1/2 z-10 -translate-x-1/2 -translate-y-1/2" aria-hidden>
+      <div className={`pointer-events-none absolute left-1/2 top-1/2 z-10 -translate-x-1/2 -translate-y-1/2 ${photoMode ? "hidden" : ""}`} aria-hidden>
         <div className="flex h-7 w-7 items-center justify-center rounded-full border border-white/55">
           <div className="h-1.5 w-1.5 rounded-full bg-white/85" />
         </div>
@@ -2216,7 +2356,7 @@ export function App() {
       )}
 
       {/* Top bar */}
-      <div className="pointer-events-none absolute inset-x-0 top-0 z-10 bg-gradient-to-b from-black/45 to-transparent px-3 pt-safe pb-6 sm:px-4">
+      <div className={`pointer-events-none absolute inset-x-0 top-0 z-10 bg-gradient-to-b from-black/45 to-transparent px-3 pt-safe pb-6 sm:px-4 ${photoMode ? "hidden" : ""}`}>
         <div className="pointer-events-none flex flex-wrap items-center gap-1.5 pt-2">
           <span className="rounded-full bg-black/45 px-3 py-1.5 text-sm font-semibold text-[#ffe9b0] backdrop-blur-sm" aria-label={`积分 ${save.points}`}>
             ⭐ {save.points}
@@ -2230,8 +2370,8 @@ export function App() {
           <span className="rounded-full bg-black/45 px-3 py-1.5 text-sm text-white/95 backdrop-blur-sm" aria-label={`当前位置：${ui.spotName}，朝向${cardinal}`}>
             📍 {ui.spotName} · {cardinal}
           </span>
-          <span className="rounded-full bg-black/35 px-2.5 py-1.5 text-xs text-white/75 backdrop-blur-sm" aria-label="游戏版本 V2.3.0 钓鱼深度">
-            V2.3.0
+          <span className="rounded-full bg-black/35 px-2.5 py-1.5 text-xs text-white/75 backdrop-blur-sm" aria-label="游戏版本 V2.5.0 独立鱼模与钓具方案">
+            V2.5.0
           </span>
           <span
             className="flex items-center gap-1 rounded-full bg-black/45 px-2.5 py-1.5 text-xs text-white/95 backdrop-blur-sm"
@@ -2330,6 +2470,14 @@ export function App() {
             <button type="button" aria-label={save.muted ? "取消静音" : "静音"} className="pointer-events-auto rounded-full bg-black/45 px-3 py-1.5 text-sm text-white backdrop-blur-sm" onClick={() => { gameAudio.ensure(); updateSave((s) => ({ ...s, muted: !s.muted })); }}>
               {save.muted ? "🔇" : "🔊"}
             </button>
+            <button
+              type="button"
+              aria-label="进入拍照模式，隐藏界面拍湖边风景"
+              className="pointer-events-auto rounded-full bg-black/45 px-3 py-1.5 text-sm text-white backdrop-blur-sm"
+              onClick={() => { gameAudio.ensure(); setPanel(null); setPhotoMode(true); }}
+            >
+              📷
+            </button>
             <button type="button" aria-label="查看玩法帮助" className="pointer-events-auto rounded-full bg-black/45 px-3 py-1.5 text-sm text-white backdrop-blur-sm" onClick={() => setShowTutorial(true)}>
               ❓
             </button>
@@ -2341,7 +2489,7 @@ export function App() {
       <button
         type="button"
         aria-label="打开放大地图，点地图位置直接定位"
-        className="absolute right-3 top-44 z-10 block rounded-2xl p-0 shadow-lg ring-1 ring-white/25 sm:top-20"
+        className={`absolute right-3 top-44 z-10 block rounded-2xl p-0 shadow-lg ring-1 ring-white/25 sm:top-20 ${photoMode ? "hidden" : ""}`}
         onClick={openMap}
       >
         <canvas ref={minimapRef} width={236} height={232} className="block h-auto w-24 rounded-2xl sm:w-[118px]" aria-hidden />
@@ -2417,8 +2565,8 @@ export function App() {
       )}
 
       {/* Bottom controls */}
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-black/55 via-black/28 to-transparent px-3 pb-safe pt-10 sm:px-4">
-        <div className="mx-auto w-full max-w-3xl pb-2">
+      <div className={`pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-black/55 via-black/28 to-transparent px-3 pb-safe pt-10 sm:px-4 ${photoMode ? "hidden" : ""}`}>
+        <div className="mx-auto w-full max-w-4xl pb-2">
           {phase === "idle" && (
             <p className="mb-1.5 text-center text-sm font-medium text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.8)] sm:mb-2 sm:text-[15px]" aria-live="polite">
               {hint}
@@ -2469,86 +2617,181 @@ export function App() {
             </div>
           )}
 
-          {/* Bait selector */}
-          <div className="mb-2 flex flex-nowrap items-center justify-center gap-1 sm:flex-wrap sm:gap-1.5" role="group" aria-label="选择鱼饵">
-            {BAITS.map((bait) => {
-              const unlocked = save.unlockedBaits.includes(bait.id);
-              const selected = save.baitId === bait.id;
-              return (
-                <button
-                  key={bait.id}
-                  type="button"
-                  aria-label={unlocked ? `鱼饵：${bait.name}，${bait.desc}` : `鱼饵：${bait.name}，需 ${bait.cost} 积分解锁`}
-                  aria-pressed={selected}
-                  title={unlocked ? bait.desc : `${bait.cost} 积分解锁`}
-                  className={`pointer-events-auto flex shrink-0 items-center gap-1 rounded-full px-2 py-1.5 text-[13px] backdrop-blur-sm transition-colors sm:gap-1.5 sm:px-3 sm:text-sm ${
-                    selected ? "bg-[#f4f1e6] font-semibold text-[#1d3b2a]" : "bg-black/45 text-white/92"
-                  } ${unlocked ? "" : "opacity-70"}`}
-                  onClick={() => {
-                    gameAudio.ensure();
-                    if (unlocked) {
-                      updateSave((s) => ({ ...s, baitId: bait.id }));
-                      setHint(`${bait.name}：${bait.desc}`);
-                    } else if (save.points >= bait.cost) {
-                      updateSave((s) => ({ ...s, points: s.points - bait.cost, unlockedBaits: [...s.unlockedBaits, bait.id], baitId: bait.id }));
-                      toast(`解锁鱼饵：${bait.name}`, "reward");
-                      gameAudio.reward();
-                    } else {
-                      toast(`${bait.name}需要 ${bait.cost} 积分，你有 ${save.points} 分`, "warn");
-                    }
-                  }}
-                >
-                  <span className="inline-block h-2.5 w-2.5 rounded-full" style={{ background: bait.color }} aria-hidden />
-                  {bait.name}
-                  {!unlocked && <span className="text-xs opacity-90">🔒{bait.cost}</span>}
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="flex items-end gap-3">
-            {/* Virtual joystick (touch + mouse) */}
-            <div
-              role="application"
-              aria-label="虚拟摇杆：拖动移动，推到底小跑"
-              className="pointer-events-auto relative h-28 w-28 shrink-0 touch-none rounded-full bg-black/38 ring-1 ring-white/30 backdrop-blur-sm sm:h-24 sm:w-24"
-              onPointerDown={(e) => onJoyPointer(e, "down")}
-              onPointerMove={(e) => onJoyPointer(e, "move")}
-              onPointerUp={(e) => onJoyPointer(e, "up")}
-              onPointerCancel={(e) => onJoyPointer(e, "up")}
-              onContextMenu={(e) => e.preventDefault()}
-            >
-              <span className="absolute left-1/2 top-1.5 -translate-x-1/2 text-[10px] text-white/70" aria-hidden>▲</span>
-              <span className="absolute bottom-1.5 left-1/2 -translate-x-1/2 text-[10px] text-white/70" aria-hidden>▼</span>
-              <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[10px] text-white/70" aria-hidden>◀</span>
-              <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-white/70" aria-hidden>▶</span>
-              <div
-                className="absolute left-1/2 top-1/2 h-12 w-12 rounded-full bg-white/28 ring-1 ring-white/55 backdrop-blur-sm"
-                style={{ transform: `translate(calc(-50% + ${joyKnob.x}px), calc(-50% + ${joyKnob.y}px))` }}
-                aria-hidden
-              />
+          {/* Gear dock (V2.5.0): schemes + rod/line/bait on the main page.
+              Replaces the old bait strip, virtual joystick and big cast
+              button — move with left-click/WASD, cast with left long-press. */}
+          <div
+            className="pointer-events-auto mx-auto w-full max-w-4xl rounded-3xl bg-[#10231a]/72 p-2 shadow-2xl ring-1 ring-white/15 backdrop-blur-md sm:p-2.5"
+            data-ui-control
+            aria-label="钓具方案栏：切换方案或单换杆、线、饵"
+          >
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-1">
+              <span className="text-sm font-semibold text-[#ffe9b0]" aria-hidden>🎣</span>
+              <span className="min-w-0 flex-1 truncate text-[13px] text-white/95 sm:text-sm" aria-label={`当前搭配：${dockRod.name}，${dockLine.name}，${dockBait?.name ?? ""}，总评 ${comboGrade} ${comboScore} 分，目标鱼 ${targetFish}`}>
+                <strong className="font-semibold">{dockRod.name}</strong>
+                <span className="text-white/60"> · </span>{dockLine.name}
+                <span className="text-white/60"> · </span>{dockBait?.name}
+                <span className="ml-2 rounded-full bg-[#e8b44a]/90 px-1.5 py-0.5 text-[11px] font-bold text-[#3a2a08]">{comboGrade} {comboScore}</span>
+                <span className="ml-2 hidden text-white/75 md:inline">目标：{targetFish}</span>
+                {gearLocked && <span className="ml-2 text-[#ffd9a8]">🔒 已抛竿，收竿后可换</span>}
+              </span>
+              <button
+                type="button"
+                aria-label={dockOpen ? "收起钓具方案栏" : "展开钓具方案栏"}
+                aria-expanded={dockOpen}
+                className="shrink-0 rounded-full bg-white/10 px-2.5 py-1 text-xs text-white/90"
+                onClick={() => setDockOpen((v) => !v)}
+              >
+                {dockOpen ? "收起 ⌄" : "钓具 ⌃"}
+              </button>
             </div>
-            <button
-              type="button"
-              aria-label={actionLabel}
-              className={`pointer-events-auto min-h-16 flex-1 touch-none rounded-2xl text-lg font-bold shadow-xl transition-colors ${
-                phase !== "idle" && phase !== "charging" ? "bg-[#2c4a3a]/92 text-[#cfe6d4]"
-                : phase === "idle" && !ui.canFish ? "bg-black/50 text-white/90 backdrop-blur-sm"
-                : "bg-gradient-to-b from-[#e8b44a] to-[#d19a2e] text-[#3a2a08]"
-              }`}
-              onPointerDown={(e) => {
-                if (e.pointerType === "mouse" && e.button !== 0) return;
-                e.preventDefault();
-                try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* best-effort */ }
-                showRing(e.clientX, e.clientY, "press");
-                pressAction();
-              }}
-              onPointerUp={(e) => { showRing(e.clientX, e.clientY, "flash"); releaseAction(); }}
-              onPointerCancel={releaseAction}
-              onContextMenu={(e) => e.preventDefault()}
-            >
-              {actionLabel}
-            </button>
+            {dockOpen && (
+              <>
+                <div className="mt-1.5 flex items-center gap-1 px-1" role="tablist" aria-label="钓具分类">
+                  {([
+                    ["preset", "方案"], ["rod", "杆"], ["line", "线"], ["bait", "饵"],
+                  ] as const).map(([tab, label]) => (
+                    <button
+                      key={tab}
+                      type="button"
+                      role="tab"
+                      aria-selected={gearTab === tab}
+                      aria-label={`钓具分类：${label}`}
+                      className={`rounded-full px-3.5 py-1 text-[13px] transition-colors sm:text-sm ${
+                        gearTab === tab ? "bg-[#7fb5a8] font-semibold text-[#0d2a24]" : "bg-white/8 text-white/85 hover:bg-white/16"
+                      }`}
+                      onClick={() => { gameAudio.ensure(); gameAudio.uiClick(); setGearTab(tab); }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                  <span className="ml-auto hidden min-w-0 truncate text-xs text-white/65 lg:block" title={comboAdvice(dockRod, dockLine, save.baitId)}>
+                    {comboAdvice(dockRod, dockLine, save.baitId)}
+                  </span>
+                </div>
+                <div className="mt-1.5 flex max-w-full flex-nowrap items-center gap-1 overflow-x-auto px-1 pb-0.5 [scrollbar-width:none] sm:flex-wrap sm:gap-1.5" role="group" aria-label={gearTab === "preset" ? "选择钓具方案" : gearTab === "rod" ? "选择鱼竿" : gearTab === "line" ? "选择鱼线" : "选择鱼饵"}>
+                  {gearTab === "preset" && (
+                    <>
+                      {save.gearPresets.map((preset) => {
+                        const active = save.activePresetId === preset.id
+                          && save.rodTypeId === preset.rodTypeId && save.lineId === preset.lineId && save.baitId === preset.baitId;
+                        const fullyUnlocked = save.unlockedRodTypes.includes(preset.rodTypeId)
+                          && save.unlockedLines.includes(preset.lineId) && save.unlockedBaits.includes(preset.baitId);
+                        return (
+                          <span key={preset.id} className="flex shrink-0 items-center">
+                            <button
+                              type="button"
+                              aria-label={`方案：${preset.name}，${rodType(preset.rodTypeId).name}，${lineType(preset.lineId).name}，${BAITS.find((b) => b.id === preset.baitId)?.name}${fullyUnlocked ? "" : "，含未解锁钓具"}`}
+                              aria-pressed={active}
+                              title={`${rodType(preset.rodTypeId).name} · ${lineType(preset.lineId).name} · ${BAITS.find((b) => b.id === preset.baitId)?.name}`}
+                              className={dockChip(active, !fullyUnlocked)}
+                              onClick={() => applyPreset(preset)}
+                            >
+                              {preset.name}{!fullyUnlocked && <span aria-hidden> 🔒</span>}
+                            </button>
+                            {preset.custom && (
+                              <button
+                                type="button"
+                                aria-label={`删除方案：${preset.name}`}
+                                className="ml-0.5 shrink-0 rounded-full bg-white/10 px-1.5 py-1 text-[11px] text-white/80"
+                                onClick={() => deletePreset(preset)}
+                              >
+                                ✕
+                              </button>
+                            )}
+                          </span>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        aria-label="把当前杆线饵搭配保存为一套新方案"
+                        className="pointer-events-auto shrink-0 rounded-full border border-dashed border-white/40 px-3 py-1.5 text-[13px] text-white/90 sm:text-sm"
+                        onClick={saveCurrentPreset}
+                      >
+                        ＋ 保存当前搭配
+                      </button>
+                    </>
+                  )}
+                  {gearTab === "rod" && ROD_TYPES.map((rod) => {
+                    const unlocked = save.unlockedRodTypes.includes(rod.id);
+                    const selected = save.rodTypeId === rod.id;
+                    return (
+                      <button
+                        key={rod.id}
+                        type="button"
+                        aria-label={unlocked ? `鱼竿：${rod.name}，${rod.lengthM} 米 ${rod.hardness} ${rod.action}，${rod.desc}` : `鱼竿：${rod.name}，需 ${rod.cost} 积分解锁`}
+                        aria-pressed={selected}
+                        title={unlocked ? rod.desc : `${rod.cost} 积分解锁 · ${rod.desc}`}
+                        className={dockChip(selected, !unlocked)}
+                        onClick={() => {
+                          if (gearLocked) { toast("已抛竿，先收竿再换杆", "warn"); return; }
+                          if (unlocked) { if (applyGear({ rodTypeId: rod.id })) setHint(`${rod.name} ${rod.lengthM}m ${rod.hardness} ${rod.action}：${rod.desc}`); }
+                          else if (save.points >= rod.cost) {
+                            updateSave((prev) => ({ ...prev, points: prev.points - rod.cost, unlockedRodTypes: [...prev.unlockedRodTypes, rod.id], rodTypeId: rod.id, activePresetId: null }));
+                            toast(`解锁鱼竿：${rod.name}`, "reward"); gameAudio.reward();
+                          } else toast(`${rod.name}需要 ${rod.cost} 积分，你有 ${save.points} 分`, "warn");
+                        }}
+                      >
+                        {rod.name}<span className="text-[11px] opacity-75">{rod.hardness}·{rod.lengthM}m</span>
+                        {!unlocked && <span className="text-xs">🔒{rod.cost}</span>}
+                      </button>
+                    );
+                  })}
+                  {gearTab === "line" && LINE_TYPES.map((line) => {
+                    const unlocked = save.unlockedLines.includes(line.id);
+                    const selected = save.lineId === line.id;
+                    return (
+                      <button
+                        key={line.id}
+                        type="button"
+                        aria-label={unlocked ? `鱼线：${line.name}，${line.desc}` : `鱼线：${line.name}，需 ${line.cost} 积分解锁`}
+                        aria-pressed={selected}
+                        title={unlocked ? line.desc : `${line.cost} 积分解锁 · ${line.desc}`}
+                        className={dockChip(selected, !unlocked)}
+                        onClick={() => {
+                          if (gearLocked) { toast("已抛竿，先收竿再换线", "warn"); return; }
+                          if (unlocked) { if (applyGear({ lineId: line.id })) setHint(`${line.name}：${line.desc}`); }
+                          else if (save.points >= line.cost) {
+                            updateSave((prev) => ({ ...prev, points: prev.points - line.cost, unlockedLines: [...prev.unlockedLines, line.id], lineId: line.id, activePresetId: null }));
+                            toast(`解锁鱼线：${line.name}`, "reward"); gameAudio.reward();
+                          } else toast(`${line.name}需要 ${line.cost} 积分，你有 ${save.points} 分`, "warn");
+                        }}
+                      >
+                        {line.name}
+                        {!unlocked && <span className="text-xs">🔒{line.cost}</span>}
+                      </button>
+                    );
+                  })}
+                  {gearTab === "bait" && BAITS.map((bait) => {
+                    const unlocked = save.unlockedBaits.includes(bait.id);
+                    const selected = save.baitId === bait.id;
+                    return (
+                      <button
+                        key={bait.id}
+                        type="button"
+                        aria-label={unlocked ? `鱼饵：${bait.name}，${bait.layer}，${bait.desc}` : `鱼饵：${bait.name}，需 ${bait.cost} 积分解锁`}
+                        aria-pressed={selected}
+                        title={unlocked ? `${bait.layer} · ${BAIT_PHYSICS[bait.id].label}` : `${bait.cost} 积分解锁`}
+                        className={dockChip(selected, !unlocked)}
+                        onClick={() => {
+                          if (gearLocked) { toast("已抛竿，先收竿再换饵", "warn"); return; }
+                          gameAudio.ensure();
+                          if (unlocked) { if (applyGear({ baitId: bait.id })) setHint(`${bait.name}（${bait.layer}）：${bait.desc}`); }
+                          else if (save.points >= bait.cost) {
+                            updateSave((prev) => ({ ...prev, points: prev.points - bait.cost, unlockedBaits: [...prev.unlockedBaits, bait.id], baitId: bait.id, activePresetId: null }));
+                            toast(`解锁鱼饵：${bait.name}`, "reward"); gameAudio.reward();
+                          } else toast(`${bait.name}需要 ${bait.cost} 积分，你有 ${save.points} 分`, "warn");
+                        }}
+                      >
+                        <span className="inline-block h-2.5 w-2.5 rounded-full" style={{ background: bait.color }} aria-hidden />
+                        {bait.name}<span className="text-[11px] opacity-75">{bait.layer}</span>
+                        {!unlocked && <span className="text-xs">🔒{bait.cost}</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            )}
           </div>
           <p className="mt-1.5 hidden text-center text-xs text-white/75 sm:block">
             左键点地面移动 · 右键拖动转视角 · 水边长按左键蓄力抛竿 · 看浮漂下沉与鱼线绷直时左键提竿 · 溜鱼按住左键收线、左右滑鼠标控竿 · WASD/空格辅助 · E 观察动物
@@ -2604,12 +2847,13 @@ export function App() {
       {showTutorial && (
         <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/55 px-4 backdrop-blur-[2px]">
           <div className="catch-pop max-h-[88dvh] w-full max-w-md overflow-y-auto rounded-3xl bg-[var(--surface)] p-6 shadow-2xl">
-            <h2 className="font-display text-2xl font-bold text-[var(--text)]">🌲 森林湖边钓鱼指南 <span className="text-sm font-normal text-[var(--dim)]">V2.3.0 钓鱼深度</span></h2>
+            <h2 className="font-display text-2xl font-bold text-[var(--text)]">🌲 森林湖边钓鱼指南 <span className="text-sm font-normal text-[var(--dim)]">V2.5.0 独立鱼模 · 钓具方案</span></h2>
             <ol className="mt-4 space-y-3 text-[15px] leading-relaxed text-[var(--text)]">
-              <li><strong>1. 第一人称探索</strong>：<strong>左键点击地面</strong>人物就自动走过去（金色圆圈是落点，会绕开树木岩石、不到深水，点水面走到最近岸边）；<strong>按住右键拖动</strong>转视角。WASD/方向键与 Shift 小跑是辅助，按下立即接管。手机：点地面移动、拖动转头、摇杆辅助。双手握着鱼竿一直在画面右下，鱼线垂着浮漂。</li>
+              <li><strong>1. 第一人称探索</strong>：<strong>左键点击地面</strong>人物就自动走过去（金色圆圈是落点，会绕开树木岩石、不到深水，点水面走到最近岸边）；<strong>按住右键拖动</strong>转视角。WASD/方向键与 Shift 小跑是辅助，按下立即接管。手机：点地面移动、拖动转头。双手握着鱼竿一直在画面右下，鱼线垂着浮漂。</li>
               <li><strong>2. 水网与钓点</strong>：主湖连着入湖溪流（上游浅滩、瀑布潭、溪口深潭）、湿地芦苇荡、出水口小河和东边林间池塘，木桥小径串联。钓点有溪流入口、湿地边、芦苇湾、荷塘、礁石滩、深水栈道、沉木湾、溪流深潭、出水口、林间池塘，冬季栈道边还有冰钓口。<strong>点右上角小地图放大，点地图任意位置直接定位</strong>（点水面落最近岸边）；钓鱼中打开地图只能看，先收竿再定位。</li>
               <li><strong>3. 看水下结构选落点</strong>：水清，能看清水草床（稀疏/中等/茂密）、沉木、礁石、碎石、泥底沙底、深浅陡坎、荷叶茎、芦苇根和栈道木桩。鲈鱼鳜鱼守沉木礁石、鲫鱼鲤鱼近水草、草鱼近荷塘、鲶鱼在深潭泥底、白条在浅滩。贴着结构<strong>边缘</strong>抛咬口最好；抛进沉木、密草、礁石中心可能挂底——鱼线绷紧抖动后会脱钩断线，没有文字提示，看线判断。图鉴标注每种鱼的栖息偏好。</li>
-              <li><strong>4. 选饵蓄力抛竿</strong>：走到水边面对湖水，<strong>长按左键</strong>（超过约 0.35 秒，出现金色蓄力环）进入蓄力，鱼竿弯起，松开抛竿；短按只移动/交互，不会误抛。蓄力时可按住右键微调方向（蓄力保持）。金色按钮和空格也能蓄力。抛得越远，鱼越大、越稀有。</li>
+              <li><strong>4. 钓具方案栏</strong>：主页面下方就是钓具栏——「方案」一键切换台钓/路亚/溪流等整套搭配（也能把当前搭配保存成自己的方案），「杆/线/饵」分类单换，栏上显示当前搭配总评与目标鱼。抛竿后钓具锁定，收竿后才能换。下方没有方向键和大按钮：移动靠左键点击地面或 WASD，抛竿靠水边长按左键。</li>
+              <li><strong>5. 蓄力抛竿</strong>：走到水边面对湖水，<strong>长按左键</strong>（超过约 0.35 秒，出现金色蓄力环）进入蓄力，鱼竿弯起，松开抛竿；短按只移动/交互，不会误抛。蓄力时可按住右键微调方向（蓄力保持）。空格也能蓄力。抛得越远，鱼越大、越稀有。</li>
               <li>
                 <strong>5. 看鱼线判断</strong>：没有文字提示，只看浮漂、鱼线和竿尖。
                 <span className="mt-2 grid grid-cols-3 gap-2 text-center text-xs text-[var(--dim)]">
@@ -2642,11 +2886,13 @@ export function App() {
               </li>
               <li><strong>6. 溜鱼挣扎</strong>：每种鱼挣扎方式不同，全靠看竿弯、线抖和水花判断，没有文字提示。<strong>爆冲/钻底/近岸最后一冲</strong>（竿尖被猛地压下、线绷到发抖、水花大或鱼影沉下去）：<strong>松线</strong>让它冲，硬拉必断。<strong>跃水洗鳃/翻滚</strong>（鱼跳出水面摇头、侧身翻滚）：<strong>稳住收线</strong>别松，松线就脱钩。<strong>横冲/绕桩钻草</strong>（鱼往一侧窜、竿向侧弯）：<strong>左右滑鼠标或 A/D 把竿带向它冲的方向</strong>牵引，反着拉会被它钻进沉木水草挂底。下方三条细条依次是张力、收线进度、鱼的体力（金色）——体力耗尽它就老实了，大鱼接近岸边还会最后一冲。应对对了体力掉得快，应对错了断线、脱钩或挂底。</li>
               <li><strong>7. 风与水流</strong>：顶部风向标箭头是相对你朝向的风向，格子是风速。风会把饵吹偏——看草木摆动幅度、落叶飘向和浮漂漂移也能判断。轻饵（面包屑）最怕风，重饵（拟饵/玉米）抗风；雨天落点更散。溪流里浮漂会被水流带向下游，<strong>抛在目标结构的上游、上风侧</strong>，让饵漂进鱼嘴边；漂进沉木密草中心会挂底。</li>
-              <li><strong>8. 竿线饵搭配</strong>：钓具页选<strong>竿</strong>（溪流短竿精准护线、通用中竿均衡、远投硬竿抛远控鱼）、<strong>线</strong>（0.8 号细线隐蔽、稀有鱼更敢咬但易断；2.5 号大力线硬拉大鱼但咬口差）、<strong>饵</strong>（重量抗风、大小配鱼嘴、腥味招底栖鱼）。搭配不当就咬口差、抛不准或断线；图鉴里每种鱼都标了推荐搭配。设置里可切<strong>休闲/标准/硬核</strong>难度（默认标准）。</li>
+              <li><strong>8. 竿线饵搭配</strong>：钓具页选<strong>竿</strong>（9 款：UL 微物到 H 大物，硬度×快/中/慢调性）、<strong>线</strong>（13 款：0.4–3.0 号 × 尼龙/碳线/PE，细线隐蔽、碳线隐形、PE 拉力无敌无延展）、<strong>饵</strong>（13 种：红虫面饵螺肉活虾小鱼亮片米诺软虫飞蝇…重量抗风、大小配鱼嘴、腥味招底栖、水层对口）。搭配不当就咬口差、抛不准或断线；图鉴里每种鱼都标了推荐搭配。设置里可切<strong>休闲/标准/硬核</strong>难度（默认标准）。</li>
               <li><strong>9. 观察动物</strong>：鹿群在东边林间空地，野兔、松鼠、鸟群、苍鹭、野鸭、青蛙、晒背的锦龟、林边的赤狐、枝头的仓鸮都在活动。<strong>只有动物真正进入你的视野、持续看见约半秒</strong>，观察提示和生态图鉴才记录——提示出现时动物就在画面里，小地图还会短暂标出金色方向点。点击可见的动物或准星对准按 E 也能互动。</li>
               <li><strong>10. 四季与生态</strong>：右上角可切换<strong>春夏秋冬、时段、天气（含雾）</strong>，季节和时段也会缓慢自动轮换（设置里可关、可调速）。春季溪流涨水野花开、夏季荷花蜻蜓多、秋季落叶满溪、冬季湖面薄冰可去栈道冰洞冰钓。鹿群、野兔、松鼠、鸟群、野鸭、锦龟、赤狐、仓鸮都有自己的作息：清晨鸟鸣、雨天蛙鸣、夜里猫头鹰、冬季苍鹭和乌龟不见踪影。真正看见动物才记入<strong>生态观察图鉴</strong>；水下鱼影越密，咬口越快。</li>
               <li><strong>视角</strong>：<strong>右键拖动转视角</strong>始终可用；支持指针锁定时可点「锁定视角」用鼠标直接转，不支持时按钮就是「拖动转视角」，按住左键或右键拖动画面即可，不会报错。</li>
-              <li><strong>营地</strong>：出生点空地有篝火和一只橘猫，走近点「篝火边烤鱼休息」，接下来 3 次抛竿咬口更快、溜鱼更稳；夜里抬头能看到银河。</li>
+              <li><strong>营地</strong>：出生点空地有篝火和一只橘猫，走近点「篝火边烤鱼休息」，接下来 3 次抛竿咬口更快、溜鱼更稳，还会用你钓到的鱼做出一道料理记进图鉴的烹饪图谱；夜里抬头能看到银河。</li>
+              <li><strong>拍照与鱼王墙</strong>：右上角 📷 进入拍照模式（隐藏界面、拖动取景、拍下保存）；图鉴顶部有鱼王墙，按最大重量接近鱼种上限的程度排名。</li>
+              <li><strong>画质</strong>：电脑与手机分开预算，近处渲染更细、远处只保留形状；设置里能看到本机平台、目标帧率与实时性能。</li>
               <li><strong>小贴士</strong>：黄昏鲈鱼活跃、夜里鲶鱼出没、雨天水略浑但鱼口更好、冬季薄冰下结构隐约可见、虹鳟相对活跃。图鉴标注每种鱼的季节、栖息与搭配偏好；设置里可调难度、画质与生态流转。</li>
             </ol>
             <button
@@ -2660,6 +2906,66 @@ export function App() {
             >
               走进森林 🎣
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Photo mode bar (V2.4.0): HUD hidden, drag to frame the shot */}
+      {photoMode && !photoUrl && (
+        <div className="absolute inset-x-0 bottom-0 z-20 flex items-center justify-center gap-3 px-4 pb-safe pt-4">
+          <div className="mb-3 flex items-center gap-3">
+            <button
+              type="button"
+              aria-label="退出拍照模式"
+              className="rounded-full bg-black/55 px-5 py-3 text-sm font-semibold text-white backdrop-blur-sm"
+              onClick={() => setPhotoMode(false)}
+            >
+              ✕ 退出
+            </button>
+            <button
+              type="button"
+              aria-label="拍下当前画面"
+              className="flex h-16 w-16 items-center justify-center rounded-full bg-white/90 text-2xl shadow-xl ring-4 ring-white/40"
+              onClick={takePhoto}
+            >
+              📷
+            </button>
+            <span className="rounded-full bg-black/45 px-3 py-2 text-xs text-white/90 backdrop-blur-sm">
+              拖动画面取景{save.photos > 0 ? ` · 已拍 ${save.photos} 张` : ""}
+            </span>
+          </div>
+        </div>
+      )}
+      {photoUrl && (
+        <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/70 px-4 py-6 backdrop-blur-[2px]" role="dialog" aria-label="照片预览">
+          <div className="catch-pop flex max-h-full w-full max-w-2xl flex-col items-center">
+            <img src={photoUrl} alt="刚拍下的森林湖边照片" className="max-h-[68dvh] w-auto rounded-2xl shadow-2xl ring-1 ring-white/30" />
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              <a
+                href={photoUrl}
+                download={`forest-fishing-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.png`}
+                aria-label="保存这张照片到设备"
+                className="rounded-full bg-[#e8b44a] px-5 py-2.5 text-sm font-bold text-[#3a2a08]"
+              >
+                💾 保存照片
+              </a>
+              <button
+                type="button"
+                aria-label="再拍一张"
+                className="rounded-full bg-white/15 px-5 py-2.5 text-sm font-semibold text-white backdrop-blur-sm"
+                onClick={() => setPhotoUrl(null)}
+              >
+                再拍一张
+              </button>
+              <button
+                type="button"
+                aria-label="关闭照片预览并退出拍照模式"
+                className="rounded-full bg-white/15 px-5 py-2.5 text-sm font-semibold text-white backdrop-blur-sm"
+                onClick={() => { setPhotoUrl(null); setPhotoMode(false); }}
+              >
+                完成
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -2694,6 +3000,34 @@ export function App() {
                   <p className="text-sm text-[var(--dim)]">
                     已解锁 {unlockedCount}/{FISH.length} 种 · 累计钓获 {save.totalCaught} 条 · 放生 {save.totalReleased} 条 · 完美提竿 {save.perfectHooks} 次
                   </p>
+                  {(() => {
+                    const kings = FISH
+                      .filter((f) => save.collection[f.id])
+                      .map((f) => ({ fish: f, entry: save.collection[f.id]! }))
+                      .sort((a, b) => b.entry.maxWeight / b.fish.weightKg[1]
+                        - a.entry.maxWeight / a.fish.weightKg[1])
+                      .slice(0, 3);
+                    if (!kings.length) return null;
+                    return (
+                      <div className="mt-3 rounded-2xl bg-[#e8b44a]/15 px-4 py-3">
+                        <h3 className="font-display text-base font-bold text-[var(--text)]">👑 鱼王墙</h3>
+                        <div className="mt-2 grid grid-cols-3 gap-2">
+                          {kings.map(({ fish, entry }, i) => (
+                            <div key={fish.id} className="rounded-xl bg-black/5 px-2.5 py-2 text-center dark:bg-white/10">
+                              <p className="text-lg" aria-hidden>{["🥇", "🥈", "🥉"][i]}</p>
+                              <FishArt fish={fish} className="mx-auto w-full max-w-[110px]" />
+                              <p className="text-sm font-bold text-[var(--text)]">{fish.name}</p>
+                              <p className="text-xs text-[var(--dim)]">
+                                最大 {entry.maxWeight.toFixed(2)} kg
+                                {entry.maxWeight >= fish.weightKg[1] * 0.92 ? " · 接近鱼王！" : ""}
+                              </p>
+                            </div>
+                          ))}
+                        </div>
+                        <p className="mt-1.5 text-xs text-[var(--dim)]">按「最大重量 ÷ 该鱼种上限」排名，越接近上限越是鱼王。</p>
+                      </div>
+                    );
+                  })()}
                   <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3">
                     {FISH.map((fish) => {
                       const entry = save.collection[fish.id];
@@ -2721,6 +3055,34 @@ export function App() {
                     })}
                   </div>
                 </>
+              )}
+
+              {panel === "dex" && (
+                <div className="mt-4">
+                  <h3 className="font-display text-lg font-bold text-[var(--text)]">
+                    🍳 篝火烹饪图谱 {Object.keys(save.cooked).length}/{FISH.length}
+                  </h3>
+                  <p className="mt-1 text-sm text-[var(--dim)]">
+                    在出生点篝火边烤鱼休息，会用你钓到的鱼做出一道料理并记进图谱；做出 4 种解锁「篝火大厨」。
+                  </p>
+                  <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {FISH.map((fish) => {
+                      const times = save.cooked[fish.id] ?? 0;
+                      const recipe = RECIPES[fish.id];
+                      return (
+                        <div key={fish.id} className={`rounded-2xl px-4 py-3 ${times ? "bg-[#e8b44a]/15" : "bg-black/[0.03] opacity-75 dark:bg-white/5"}`}>
+                          <p className="text-[15px] font-bold text-[var(--text)]">
+                            {times ? "🍳" : "🔒"} {times ? recipe?.dish : "尚未做出"}
+                            {times > 0 && <span className="ml-2 text-xs font-normal text-[var(--dim)]">做过 {times} 次</span>}
+                          </p>
+                          <p className="mt-0.5 text-sm text-[var(--dim)]">
+                            {times ? `${fish.name} · ${recipe?.desc}` : `钓到${fish.name}后去篝火边试试`}
+                          </p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
               )}
 
               {panel === "eco" && (
@@ -2810,6 +3172,12 @@ export function App() {
               )}
 
               {panel === "achievements" && (
+                <>
+                <p className="mb-3 text-sm text-[var(--dim)]">
+                  🏅 成就墙 {save.achievements.length}/{ACHIEVEMENTS.length} · 累计钓获 {save.totalCaught} 条 ·
+                  图鉴 {unlockedCount}/{FISH.length} · 生态 {Object.keys(save.eco).length}/{ECO_ENTRIES.length} ·
+                  料理 {Object.keys(save.cooked).length}/{FISH.length} · 照片 {save.photos} 张
+                </p>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {ACHIEVEMENTS.map((ach) => {
                     const unlocked = save.achievements.includes(ach.id);
@@ -2821,13 +3189,14 @@ export function App() {
                     );
                   })}
                 </div>
+                </>
               )}
 
               {panel === "gear" && (
                 <div className="space-y-4">
                   <div className="rounded-2xl bg-[#1d3b2a]/10 px-4 py-3 dark:bg-white/10">
                     <p className="font-display text-base font-bold text-[var(--text)]">
-                      当前搭配：{rodType(save.rodTypeId).name} · {lineType(save.lineId).name}（{lineType(save.lineId).gauge}）· {BAITS.find((b) => b.id === save.baitId)?.name}
+                      当前搭配：{rodType(save.rodTypeId).name} · {lineType(save.lineId).name}（{lineType(save.lineId).gauge} {lineType(save.lineId).material}）· {BAITS.find((b) => b.id === save.baitId)?.name}
                       <span className="ml-2 text-sm font-normal text-[var(--dim)]">{difficultyParams(save.difficulty).label}难度</span>
                     </p>
                     <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
@@ -2850,7 +3219,7 @@ export function App() {
                     </div>
                   </div>
                   <div>
-                    <h3 className="font-display text-lg font-bold text-[var(--text)]">钓竿（长度 · 硬度 · 调性）</h3>
+                    <h3 className="font-display text-lg font-bold text-[var(--text)]">钓竿（{ROD_TYPES.length} 款 · 长度 · 硬度 UL–H · 调性）</h3>
                     <div className="mt-2 space-y-2">
                       {ROD_TYPES.map((rod) => {
                         const unlocked = save.unlockedRodTypes.includes(rod.id);
@@ -2858,7 +3227,7 @@ export function App() {
                         return (
                           <div key={rod.id} className="flex items-center gap-3 rounded-2xl bg-black/5 px-4 py-3 dark:bg-white/10">
                             <div className="min-w-0 flex-1">
-                              <p className="font-medium text-[var(--text)]">{rod.name} <span className="text-sm font-normal text-[var(--dim)]">{rod.lengthM}m · {rod.action}</span></p>
+                              <p className="font-medium text-[var(--text)]">{rod.name} <span className="text-sm font-normal text-[var(--dim)]">{rod.lengthM}m · {rod.hardness} 硬度 · {rod.action}</span></p>
                               <p className="text-sm text-[var(--dim)]">{rod.desc}</p>
                             </div>
                             {unlocked ? (
@@ -2892,7 +3261,7 @@ export function App() {
                     </div>
                   </div>
                   <div>
-                    <h3 className="font-display text-lg font-bold text-[var(--text)]">鱼线（号数 · 拉力 · 隐蔽）</h3>
+                    <h3 className="font-display text-lg font-bold text-[var(--text)]">鱼线（{LINE_TYPES.length} 款 · 号数 · 尼龙/碳线/PE）</h3>
                     <div className="mt-2 space-y-2">
                       {LINE_TYPES.map((line) => {
                         const unlocked = save.unlockedLines.includes(line.id);
@@ -2900,7 +3269,7 @@ export function App() {
                         return (
                           <div key={line.id} className="flex items-center gap-3 rounded-2xl bg-black/5 px-4 py-3 dark:bg-white/10">
                             <div className="min-w-0 flex-1">
-                              <p className="font-medium text-[var(--text)]">{line.name} <span className="text-sm font-normal text-[var(--dim)]">{line.gauge}</span></p>
+                              <p className="font-medium text-[var(--text)]">{line.name} <span className="text-sm font-normal text-[var(--dim)]">{line.gauge} · {line.material}</span></p>
                               <p className="text-sm text-[var(--dim)]">{line.desc}</p>
                             </div>
                             {unlocked ? (
@@ -2934,7 +3303,7 @@ export function App() {
                     </div>
                   </div>
                   <div>
-                    <h3 className="font-display text-lg font-bold text-[var(--text)]">鱼饵（当前积分 ⭐ {save.points}）</h3>
+                    <h3 className="font-display text-lg font-bold text-[var(--text)]">鱼饵（{BAITS.length} 种 · 当前积分 ⭐ {save.points}）</h3>
                     <div className="mt-2 space-y-2">
                       {BAITS.map((bait) => {
                         const unlocked = save.unlockedBaits.includes(bait.id);
@@ -2942,7 +3311,7 @@ export function App() {
                           <div key={bait.id} className="flex items-center gap-3 rounded-2xl bg-black/5 px-4 py-3 dark:bg-white/10">
                             <span className="h-4 w-4 shrink-0 rounded-full" style={{ background: bait.color }} aria-hidden />
                             <div className="min-w-0 flex-1">
-                              <p className="font-medium text-[var(--text)]">{bait.name} <span className="text-sm font-normal text-[var(--dim)]">{BAIT_PHYSICS[bait.id].weightG}g</span></p>
+                              <p className="font-medium text-[var(--text)]">{bait.name} <span className="text-sm font-normal text-[var(--dim)]">{BAIT_PHYSICS[bait.id].weightG}g · {bait.layer}</span></p>
                               <p className="text-sm text-[var(--dim)]">{bait.desc} · {BAIT_PHYSICS[bait.id].label}</p>
                             </div>
                             {unlocked ? (
@@ -3127,9 +3496,17 @@ export function App() {
                   <div className="rounded-2xl bg-black/5 px-4 py-3 dark:bg-white/10">
                     <p className="font-medium text-[var(--text)]">画质</p>
                     <p className="text-sm text-[var(--dim)]">
-                      当前{["低", "中", "高"][ui.tier]}画质 · 约 {ui.fps} fps · 渲染分辨率 {ui.pixelRatio.toFixed(2)}×
+                      {ui.platformLabel || "本机"}预算 · 当前{["低", "中", "高"][ui.tier]}画质 · 约 {ui.fps} fps（目标 {ui.targetFps}）·
+                      渲染分辨率 {ui.pixelRatio.toFixed(2)}×
                       {ui.dynScale < 0.99 ? `（动态缩放 ${Math.round(ui.dynScale * 100)}%）` : ""}。
-                      自动档（默认）按帧率调整分辨率、阴影与草木密度；手动最高也有帧率保护，掉帧先降分辨率再降密度，不会硬撑卡顿。
+                      以电脑为主：电脑默认高档，最高档像素比 2×、阴影 2048px、近景纹理 1024px、各向异性 16×、近景草木加密；
+                      手机只保基本可玩（自动低档起步、不卡死）。自动档按本机目标帧率调整分辨率、阴影与草木密度；
+                      手动最高也有帧率保护，掉帧先降分辨率再降密度，不会硬撑卡顿。
+                    </p>
+                    <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+                      距离分级渲染：近处 25m 内英雄模型+草叶+细节阴影，中景 25–60m 简化模型+草卡，
+                      60m 外只保留叶簇形状与颜色层次融入雾里（当前树木区块近 {ui.ringNear} / 中 {ui.ringMid} / 远 {ui.ringFar}，
+                      模型切换约 {ui.lodSwitchM}m，各向异性 {ui.anisotropy}×）。走近自动变清晰，走远自动省性能，过渡无跳变。
                     </p>
                     <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]" aria-label="性能预算实测">
                       性能实测：每帧约 {(ui.triangles / 10000).toFixed(1)} 万三角面 · {ui.drawCalls} 次绘制 ·
@@ -3281,33 +3658,32 @@ function FishPreview({ speciesId, speciesName }: { speciesId: string; speciesNam
     };
     void new GLTFLoader().loadAsync(url).then((gltf) => {
       if (disposed) return;
+      const bounds = new THREE.Box3().setFromObject(gltf.scene);
+      const size = bounds.getSize(new THREE.Vector3());
       const model = placeModel(gltf.scene, 0.72);
       model.rotation.y = -Math.PI / 2;
-      model.position.y = -0.36;
+      // Same per-species shaping as the in-world fish (V2.5.0), plus a
+      // fit factor so long slim bodies (eel, oarfish, herring) do not
+      // overflow the preview canvas when scaled by height alone.
+      const renderedLen = (size.z * 0.72 / Math.max(0.001, size.y)) * mapping.lengthScale;
+      const fit = Math.min(1, 1.62 / Math.max(0.001, renderedLen));
+      model.scale.set(mapping.girth * fit, mapping.height * fit, mapping.lengthScale * fit);
+      model.position.y = -0.36 * mapping.height * fit;
       model.traverse((obj) => {
         const mesh = obj as THREE.Mesh;
         if (!mesh.isMesh) return;
         const mat = (mesh.material as THREE.MeshStandardMaterial).clone();
         mat.color.set(mapping.tint);
+        if (mapping.emissive) {
+          mat.emissive.set(mapping.emissive);
+          mat.emissiveIntensity = mapping.emissiveIntensity ?? 0.4;
+        }
         mat.roughness = 0.34;
         mat.envMapIntensity = 1.1;
-        if (mat.map) mat.map.anisotropy = 8;
+        if (mat.map) mat.map.anisotropy = 16;
         if (mat.normalMap) mat.normalScale.setScalar(1.15);
-        mat.onBeforeCompile = (shader) => {
-          shader.uniforms.uTime = uniforms.uTime;
-          shader.uniforms.uAmp = uniforms.uAmp;
-          shader.uniforms.uFreq = uniforms.uFreq;
-          shader.vertexShader = shader.vertexShader
-            .replace("#include <common>", "#include <common>\nuniform float uTime;\nuniform float uAmp;\nuniform float uFreq;")
-            .replace(
-              "#include <begin_vertex>",
-              `#include <begin_vertex>
-              {
-                float tailFac = smoothstep(0.55, -0.95, position.z);
-                transformed.x += sin(uTime * uFreq - position.z * 2.6) * uAmp * tailFac;
-              }`,
-            );
-        };
+        // V2.5.0: same swim-bend + body morph as the in-world fish.
+        applyFishShader(mat, mapping, uniforms, Math.max(0.1, size.z / 2));
         mesh.material = mat;
       });
       holder.add(model);

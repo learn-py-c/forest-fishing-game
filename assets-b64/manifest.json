@@ -85,6 +85,16 @@
     "bytes": 152760
   },
   {
+    "path": "src/assets/models/fish-atlantic-cod.glb",
+    "b64": "src__assets__models__fish-atlantic-cod.glb.b64",
+    "bytes": 411400
+  },
+  {
+    "path": "src/assets/models/fish-atlantic-herring.glb",
+    "b64": "src__assets__models__fish-atlantic-herring.glb.b64",
+    "bytes": 452164
+  },
+  {
     "path": "src/assets/models/fish-channel-catfish.glb",
     "b64": "src__assets__models__fish-channel-catfish.glb.b64",
     "bytes": 428544
@@ -95,14 +105,39 @@
     "bytes": 419376
   },
   {
+    "path": "src/assets/models/fish-common-sturgeon.glb",
+    "b64": "src__assets__models__fish-common-sturgeon.glb.b64",
+    "bytes": 453040
+  },
+  {
     "path": "src/assets/models/fish-discus-fish.glb",
     "b64": "src__assets__models__fish-discus-fish.glb.b64",
     "bytes": 461136
   },
   {
+    "path": "src/assets/models/fish-european-eel.glb",
+    "b64": "src__assets__models__fish-european-eel.glb.b64",
+    "bytes": 395884
+  },
+  {
+    "path": "src/assets/models/fish-giant-grouper.glb",
+    "b64": "src__assets__models__fish-giant-grouper.glb.b64",
+    "bytes": 451212
+  },
+  {
     "path": "src/assets/models/fish-goldfish.glb",
     "b64": "src__assets__models__fish-goldfish.glb.b64",
     "bytes": 365440
+  },
+  {
+    "path": "src/assets/models/fish-great-barracuda.glb",
+    "b64": "src__assets__models__fish-great-barracuda.glb.b64",
+    "bytes": 543128
+  },
+  {
+    "path": "src/assets/models/fish-guppy-fish.glb",
+    "b64": "src__assets__models__fish-guppy-fish.glb.b64",
+    "bytes": 455532
   },
   {
     "path": "src/assets/models/fish-koi-fish.glb",
@@ -115,9 +150,24 @@
     "bytes": 496184
   },
   {
+    "path": "src/assets/models/fish-mahi-mahi-fish.glb",
+    "b64": "src__assets__models__fish-mahi-mahi-fish.glb.b64",
+    "bytes": 392400
+  },
+  {
+    "path": "src/assets/models/fish-neon-tetra-fish.glb",
+    "b64": "src__assets__models__fish-neon-tetra-fish.glb.b64",
+    "bytes": 416380
+  },
+  {
     "path": "src/assets/models/fish-northern-pike.glb",
     "b64": "src__assets__models__fish-northern-pike.glb.b64",
     "bytes": 533860
+  },
+  {
+    "path": "src/assets/models/fish-oarfish.glb",
+    "b64": "src__assets__models__fish-oarfish.glb.b64",
+    "bytes": 518512
   },
   {
     "path": "src/assets/models/fish-rainbow-trout.glb",
@@ -125,9 +175,19 @@
     "bytes": 558100
   },
   {
+    "path": "src/assets/models/fish-red-snapper.glb",
+    "b64": "src__assets__models__fish-red-snapper.glb.b64",
+    "bytes": 444416
+  },
+  {
     "path": "src/assets/models/fish-sardine-fish.glb",
     "b64": "src__assets__models__fish-sardine-fish.glb.b64",
     "bytes": 456588
+  },
+  {
+    "path": "src/assets/models/fish-stonefish.glb",
+    "b64": "src__assets__models__fish-stonefish.glb.b64",
+    "bytes": 472108
   },
   {
     "path": "src/assets/models/flowergroup.glb",

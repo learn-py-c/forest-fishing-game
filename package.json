@@ -1,9 +1,9 @@
 {
   "name": "forest-fishing-game",
-  "version": "2.3.0",
+  "version": "2.5.0",
   "private": true,
   "type": "module",
-  "description": "周末休闲的 3D 森林钓鱼游戏：第一人称探索、四季昼夜生态、水网与水下结构、环境干扰抛投、按鱼种区分的溜鱼挣扎、竿线饵搭配与三档难度。",
+  "description": "周末休闲的 3D 森林钓鱼游戏：第一人称探索、四季昼夜生态、水网与水下结构、21 种鱼各有独立模型与挣扎动画、主页面钓具方案栏（方案/杆/线/饵）、环境干扰抛投与三档难度。",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
